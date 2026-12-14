@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opencomplex2"
+version = "0.1.0.dev0"
+description = "OpenComplex2 structure prediction and ensemble sampling"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    # PyTorch Inductor imports setuptools when compiling native attention kernels.
+    "setuptools>=69",
+    "torch>=2.10",
+]
+
+[project.optional-dependencies]
+ligands = ["rdkit"]
+dev = ["pytest>=8", "ruff>=0.11"]
+
+[project.scripts]
+oc2 = "opencomplex2.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]

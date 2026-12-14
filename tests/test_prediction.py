@@ -1,0 +1,215 @@
+"""Check reconstruction, atom correspondence and exact fixed-column output."""
+
+import json
+
+import numpy as np
+import pytest
+import torch
+
+from opencomplex2 import solver
+from opencomplex2.constants import DENSE_ATOMS, GEOM_DIM
+from opencomplex2.parallel import PairGrid
+from opencomplex2.prediction import Atom, Prediction
+
+
+def _features():
+    slots = torch.full((2, DENSE_ATOMS), -1, dtype=torch.long)
+    slots[0, [0, 2]] = torch.tensor([1, 2])
+    slots[1, :2] = torch.tensor([0, 1])
+    return {
+        "grid": PairGrid(2, torch.device("cpu")),
+        "atom_indices": slots,
+        "dense_exists": (slots >= 0).float(),
+        "n_tokens": 2,
+        "sym_multiplier": 1,
+        "achiral_mask": torch.zeros(2),
+        "single_atom": torch.zeros(2, dtype=torch.bool),
+        "entity_id": torch.zeros(2, dtype=torch.long),
+        "asu_atoms": [
+            [
+                (1, 0, "GLY", "N", "N", 0, 2),
+                (2, 1, "MSE", "CA", "C", 0, 0),
+                (3, 2, "ALA", "C", "C", 1, 1),
+            ],
+            [(1, 0, "UNL", "CL1", "CL", 1, 0)],
+        ],
+        "cyclic_lens": [3, 0],
+        "motif_bonds": [],
+    }
+
+
+def _reconstruct(feats):
+    geometry = torch.ones((2, 2, GEOM_DIM))
+    return solver.reconstruct(geometry, feats, request_seed=7, sample_index=3, sp_size=1, spread=45)
+
+
+@pytest.fixture
+def prediction(monkeypatch):
+    dense = torch.zeros((2, 1, DENSE_ATOMS, 3))
+    dense[0, 0, 2] = torch.tensor([1.123456, -2, 3])
+    dense[0, 0, 0] = torch.tensor([10, 11, 12])
+    dense[1, 0, 1] = torch.tensor([13, 14, 15])
+    dense[1, 0, 0] = torch.tensor([16, 17, 18])
+    monkeypatch.setattr(solver, "_solve", lambda *_: (dense, 0.125, "C"))
+    result = _reconstruct(_features())
+    dense.zero_()
+    return result
+
+
+def test_export_order_precision_and_cyclization(prediction):
+    assert prediction.atoms == (
+        Atom("A", 1, "GLY", "N", "N", False),
+        Atom("A", 2, "MSE", "CA", "C", True),
+        Atom("A", 3, "ALA", "C", "C", False),
+        Atom("B", 1, "UNL", "CL1", "CL", True),
+    )
+    expected = np.array(
+        [[1.123456, -2, 3], [10, 11, 12], [13, 14, 15], [16, 17, 18]], dtype=np.float32
+    )
+    np.testing.assert_array_equal(prediction.coordinates, expected, strict=True)
+    with pytest.raises(ValueError, match="read-only"):
+        prediction.coordinates[0, 0] = 0
+    records = (
+        "ATOM      1  N   GLY A   1       1.123  -2.000   3.000  1.00  1.00           N",
+        "HETATM    2  CA  MSE A   2      10.000  11.000  12.000  1.00  1.00           C",
+        "ATOM      3  C   ALA A   3      13.000  14.000  15.000  1.00  1.00           C",
+        "TER       4      ALA A   3",
+        "HETATM    5 CL1  UNL B   1      16.000  17.000  18.000  1.00  1.00          CL",
+        "TER       6      UNL B   1",
+        "CONECT    1    3",
+        "CONECT    3    1",
+        "END",
+    )
+    assert prediction.pdb == "".join(record.ljust(80) + "\n" for record in records)
+
+
+def test_summary_is_independent_and_needs_no_pdb(prediction, monkeypatch):
+    monkeypatch.setattr(Prediction, "pdb", property(lambda _: pytest.fail("unexpected PDB")))
+    row = prediction.summary()
+    assert json.loads(json.dumps(row)) == {
+        "request_seed": 7,
+        "sample_index": 3,
+        "sp_size": 1,
+        "spread": 45,
+        "n_tokens": 2,
+        "solve_loss": 0.125,
+        "valid_bonds_ratio": 0.0,
+        "symmetry": "C",
+        "ca_rg": None,
+    }
+    row["request_seed"] = 8
+    assert prediction.summary()["request_seed"] == 7
+    assert "n_atoms=4" in repr(prediction)
+    assert "coordinates" not in repr(prediction)
+
+
+def test_save_protects_existing_files(prediction, tmp_path):
+    path = tmp_path / "sample.pdb"
+    assert prediction.save_pdb(str(path)) == path
+    assert path.read_text() == prediction.pdb
+    path.write_text("keep")
+    with pytest.raises(FileExistsError):
+        prediction.save_pdb(path)
+    assert path.read_text() == "keep"
+    prediction.save_pdb(path, overwrite=True)
+    assert path.read_text() == prediction.pdb
+    with pytest.raises(FileNotFoundError):
+        prediction.save_pdb(tmp_path / "missing" / path.name)
+
+
+def test_assign_copies_before_export(monkeypatch):
+    feats = _features()
+    feats["sym_multiplier"] = 2
+    feats["motif_bonds"] = [(0, 1, 0, 1)]
+    dense = torch.zeros((2, 2, DENSE_ATOMS, 3))
+    dense[0, :, 0, 0] = torch.tensor([12.0, 1.0])
+    dense[1, :, 1, 0] = torch.tensor([2.0, 10.0])
+    monkeypatch.setattr(solver, "_solve", lambda *_: (dense, 0.0, "C"))
+    result = _reconstruct(feats)
+    assert "".join(a.chain_id for a in result.atoms) == "AAABCCCD"
+    assert result.metrics.valid_bonds_ratio == 1.0
+    assert result.metrics.ca_rg is None
+    np.testing.assert_array_equal(result.coordinates[[1, 2, 5, 6], 0], [1, 2, 12, 10])
+    assert "CONECT    7    9" in result.pdb
+
+
+def test_solver_gradients_and_single_chain_radius():
+    feats = _features()
+    feats["asu_atoms"] = [[(1, 1, "MSE", "CA", "C", 0, 0), (2, 1, "GLY", "CA", "C", 1, 0)]]
+    feats["cyclic_lens"] = [0]
+    precision = torch.get_float32_matmul_precision()
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        torch.random.default_generator.manual_seed(7)
+        result = _reconstruct(feats)
+        assert not torch.is_grad_enabled()
+    assert torch.get_float32_matmul_precision() == precision
+    assert np.isfinite(result.metrics.solve_loss)
+    first, second = result.coordinates
+    assert result.metrics.ca_rg == pytest.approx(np.linalg.norm(first - second) / 2, abs=1e-6)
+
+
+def test_converged_start_skips_remaining_random_draws(monkeypatch):
+    offsets = []
+
+    def trial(*args):
+        offset = args[-2]
+        offsets.append(offset)
+        dense = torch.full((2, 1, DENSE_ATOMS, 3), offset)
+        return dense, 1e-9 if offset == 5 else 0.1
+
+    monkeypatch.setattr(solver, "_solve_single_start", trial)
+    result = _reconstruct(_features())
+    assert offsets == [0, 5]
+    assert result.metrics.solve_loss == 1e-9
+    assert np.all(result.coordinates == 5)
+
+
+def test_failed_starts_restore_precision_and_preserve_cause(monkeypatch):
+    offsets = []
+
+    def fail(*args):
+        offsets.append(args[-2])
+        raise ValueError("failed trial")
+
+    monkeypatch.setattr(solver, "_solve_single_start", fail)
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("high")
+        with pytest.raises(RuntimeError, match="All structure solver starts") as caught:
+            _reconstruct(_features())
+        assert str(caught.value.__cause__) == "failed trial"
+        assert torch.get_float32_matmul_precision() == "high"
+        assert offsets == [0, 5, 10]
+    finally:
+        torch.set_float32_matmul_precision(previous)
+
+
+def test_solver_propagates_memory_failure(monkeypatch):
+    def fail(*args):
+        raise torch.OutOfMemoryError("simulation")
+
+    monkeypatch.setattr(solver, "_solve_single_start", fail)
+    previous = torch.get_float32_matmul_precision()
+    with pytest.raises(torch.OutOfMemoryError, match="simulation"):
+        _reconstruct(_features())
+    assert torch.get_float32_matmul_precision() == previous
+
+
+def test_symmetric_solver_uses_float32_even_with_float64_default():
+    features = _features()
+    features["sym_multiplier"] = 2
+    geometry = torch.ones((2, 2, GEOM_DIM), dtype=torch.float32)
+    previous = torch.get_default_dtype()
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(11)
+        try:
+            torch.set_default_dtype(torch.float64)
+            result = solver.reconstruct(
+                geometry, features, request_seed=11, sample_index=0, sp_size=1, spread=30
+            )
+            assert torch.get_default_dtype() == torch.float64
+        finally:
+            torch.set_default_dtype(previous)
+    assert result.coordinates.dtype == np.float32
+    assert result.metrics.symmetry == "C"
+    assert np.isfinite(result.metrics.solve_loss)

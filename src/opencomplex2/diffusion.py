@@ -1,0 +1,112 @@
+"""Reverse diffusion in pairwise relative geometry space."""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor
+
+from .constants import GEOM_DIM, NUM_SLOTS
+from .network import OC2Denoiser, chunk_slices
+from .options import InferenceOptions
+
+_NUM_STEPS = 10_000
+_ETA = 1.0
+
+
+def _sigmoid_alpha_bar() -> Tensor:
+    """Tabulate cumulative signal power from clean (1) to pure noise (0)."""
+    s = torch.sigmoid(torch.linspace(-8.0, 8.0, _NUM_STEPS + 1, dtype=torch.float64))
+    return ((s[-1] - s) / (s[-1] - s[0])).float()
+
+
+def _mask_geometry_(geometry: Tensor, features: dict) -> Tensor:
+    """Zero absent slots and keep only distances for achiral reference tokens."""
+    grid = features["grid"]
+    slots = geometry.view(grid.block, grid.block, NUM_SLOTS, 4)
+    slots.mul_(features["sparse_exists"][None, grid.j, :, None])
+    slots[..., :3].mul_((1.0 - features["achiral_mask"][grid.i])[:, None, None, None])
+    return geometry
+
+
+@torch.no_grad()
+def sample_geometry(
+    model: OC2Denoiser,
+    feats: dict,
+    *,
+    spread: int,
+    options: InferenceOptions,
+) -> Tensor:
+    """Denoise a local pair tile and return [row, column, 134 × 4] in float32.
+
+    Each row provides the reference frame for the column token's atom slots.
+    The four channels encode relative xyz and distance in the model's scaled
+    representation. Self-conditioning feeds back one anchor distance channel
+    per pair across both iterations and noise levels.
+    """
+    grid = feats["grid"]
+    device, n = feats["tau"].device, grid.block
+    chunk_size = options.chunk_size
+    if chunk_size is None and grid.n > 512:
+        chunk_size = 256  # The pivot axis still spans the full sequence.
+
+    alpha_bars = _sigmoid_alpha_bar().to(device)
+    # Unpaired attention is local to one alignment group. True means allowed.
+    unpaired_bias = (feats["unpaired_mask"].float() - 1.0)[..., None] * 1e9
+    anchor_index = feats["anchor_ch"][None, grid.j, None].expand(n, -1, 1)
+
+    x_t = torch.randn((n, n, GEOM_DIM), device=device, dtype=torch.float32)
+    anchor_distances = None
+    t = _NUM_STEPS
+    while True:
+        ab_t = alpha_bars[t]
+        time_embedding = model.time_embedding(ab_t)
+        passes_left = options.self_cond_iters
+        while True:
+            z = model.embedder(
+                x_t,
+                feats["tau"],
+                feats["bonds"],
+                feats["count"],
+                spread,
+                model.work_dtype,
+                grid,
+                chunk_size=chunk_size,
+            )
+            raw_x0 = model(
+                z,
+                anchor_distances,
+                time_embedding,
+                feats["msa_paired"],
+                feats["msa_unpaired"],
+                unpaired_bias,
+                grid,
+                chunk_size=chunk_size,
+                online_qkv=options.online_qkv,
+            )
+            del z
+            anchor_distances = torch.gather(raw_x0, -1, anchor_index)
+            passes_left -= 1
+            if passes_left == 0:
+                break
+            # Between passes only the anchor distances are needed.
+            del raw_x0
+
+        pred_x0 = _mask_geometry_(raw_x0.float(), feats)
+        del raw_x0
+        if t == 0:
+            return pred_x0
+
+        # Sample one noise tile per transition, independent of the row chunk size.
+        t = max(0, t - options.step_stride)
+        ab_next = alpha_bars[t]
+        variance = (1.0 - ab_next) / (1.0 - ab_t) * (1.0 - ab_t / ab_next)
+        sigma = _ETA * variance.clamp_min(0.0).sqrt()
+        c_eps = (1.0 - ab_next - sigma.square()).clamp_min(0.0).sqrt()
+        noise = torch.randn_like(pred_x0)
+        for rows in chunk_slices(n, chunk_size):
+            pred_eps = (x_t[rows] - ab_t.sqrt() * pred_x0[rows]) / (
+                (1.0 - ab_t).clamp_min(0.0).sqrt()
+            )
+            x_t[rows] = ab_next.sqrt() * pred_x0[rows] + c_eps * pred_eps + sigma * noise[rows]
+            del pred_eps
+        del pred_x0, noise
