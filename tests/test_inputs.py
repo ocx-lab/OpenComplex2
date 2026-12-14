@@ -189,3 +189,11 @@ def test_symmetric_entities_resolve_missing_alignment_independently(tmp_path):
     cached.write_text(">query\nAC\n>hit\nA-\n")
     completed = search.complete(target)
     assert completed.chains == (*chains[:2], Protein("AC", a3m=cached))
+
+
+def test_msa_search_requires_path_and_validates_databases(tmp_path):
+    with pytest.raises(ValueError, match="msa_path"):
+        MSASearch()
+    with pytest.raises(FileNotFoundError, match="protein sequence databases"):
+        MSASearch(msa_path=tmp_path).complete(Protein("ACDEFGHIK"))
+    assert not (tmp_path / "a3m").exists()

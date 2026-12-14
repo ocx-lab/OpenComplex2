@@ -10,6 +10,7 @@ import torch.distributed as dist
 
 from .inputs import DNA, RNA, Complex, Ligand, Protein, load_chains
 from .model import DEFAULT_CHECKPOINT, load_model
+from .msa import DEFAULT_CACHE_SUBDIR, MSASearch
 from .options import (
     DEFAULT_COMPILE,
     DEFAULT_DEVICE,
@@ -60,6 +61,28 @@ def _parser() -> argparse.ArgumentParser:
     )
     inputs.add_argument(
         "--sym", type=int, default=DEFAULT_SYMMETRY, help="Global symmetry multiplier from 1 to 60."
+    )
+
+    msa = parser.add_argument_group("local MSA search")
+    msa.add_argument(
+        "--msa-enabled",
+        action="store_true",
+        help="Run local HMMER search for missing alignments. Requires --msa-path.",
+    )
+    msa.add_argument(
+        "--msa-path",
+        type=Path,
+        help=f"Local FASTA directory. Default cache under <msa-path>/{DEFAULT_CACHE_SUBDIR}.",
+    )
+    msa.add_argument(
+        "--msa-cache-dir",
+        type=Path,
+        help="Reuse an A3M cache offline, or override the search cache directory.",
+    )
+    msa.add_argument(
+        "--msa-pair",
+        action="store_true",
+        help="Resolve species-paired hits with --msa-enabled or --msa-cache-dir.",
     )
 
     sampling = parser.add_argument_group("sampling")
@@ -160,6 +183,17 @@ def _run(args: argparse.Namespace) -> None:
     positive_int("num_samples", args.num_samples)
     validate_seed(args.seed)
     parse_spread(args.spread)
+    if args.msa_enabled and args.msa_path is None:
+        raise ValueError("--msa-enabled requires --msa-path.")
+    if args.msa_pair and not (args.msa_enabled or args.msa_cache_dir):
+        raise ValueError("--msa-pair requires --msa-enabled or --msa-cache-dir.")
+    if args.msa_enabled or args.msa_cache_dir:
+        search = MSASearch(
+            msa_path=args.msa_path if args.msa_enabled else None,
+            cache_dir=args.msa_cache_dir,
+            pair=args.msa_pair,
+        )
+        target = search.complete(target)
     model = load_model(args.ckpt, device=args.device, compile=args.compile, sp_size=args.sp_size)
     if model.is_master:
         args.out_dir.mkdir(parents=True, exist_ok=True)

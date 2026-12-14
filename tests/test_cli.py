@@ -158,3 +158,50 @@ def test_help_requires_no_model(loader, capsys):
     help_text = capsys.readouterr().out
     assert "--paired-a3m" in help_text and "--no-compile" in help_text
     loader.assert_not_called()
+
+
+def test_cli_msa_path_and_enabled_flags(loader, tmp_path, monkeypatch):
+    run = Mock(return_value=[("hit", "ACD")])
+    monkeypatch.setattr("opencomplex2.msa._run_hmmer_search", run)
+    seq = "ACD"
+    msa_path = tmp_path / "msa_db"
+    msa_path.mkdir()
+    (msa_path / "sbfd_hits.fasta").write_text(f">HIT1\n{seq}\n")
+
+    # Without --msa-enabled, --msa-path alone does not run HMMER search.
+    cli.main(["--protein", seq, "--msa-path", str(msa_path)])
+    assert loader.return_value.sample.call_args.args[0].chains[0].a3m is None
+
+    # --msa-enabled with --msa-path runs search and writes directly to <msa-path>/a3m.
+    cli.main(["--protein", seq, "--msa-enabled", "--msa-path", str(msa_path)])
+    target = loader.return_value.sample.call_args.args[0]
+    a3m_path = target.chains[0].a3m
+    assert a3m_path is not None and Path(a3m_path).is_file()
+    assert Path(a3m_path).parent == msa_path / "a3m" / "protein"
+    cli.main(["--protein", seq, "--msa-cache-dir", str(msa_path / "a3m")])
+    assert loader.return_value.sample.call_args.args[0] == target
+    run.assert_called_once()
+
+
+def test_cli_msa_enabled_without_path_fails_before_model_loading(loader, capsys):
+    with pytest.raises(SystemExit) as error:
+        cli.main(["--protein", "AG", "--msa-enabled"])
+    assert error.value.code != 0
+    assert "--msa-path" in capsys.readouterr().err
+    loader.assert_not_called()
+
+
+def test_parallel_msa_error_precedes_group_initialization(loader, tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        cli.main(
+            ["--protein", "AG", "--sp-size", "2", "--msa-enabled", "--msa-path", str(tmp_path)]
+        )
+    assert "No protein sequence databases" in capsys.readouterr().err
+    loader.assert_not_called()
+
+
+def test_msa_pair_requires_explicit_resolution(loader, capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["--protein", "AG", "--msa-pair"])
+    assert "--msa-pair requires" in capsys.readouterr().err
+    loader.assert_not_called()

@@ -1,20 +1,33 @@
-"""Offline A3M loading, entity columns and per-sample alignment tracks."""
+"""A3M loading, optional local HMMER search, entity columns and per-sample tracks."""
 
 from __future__ import annotations
 
 import hashlib
 import os
+import tempfile
+import warnings
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NamedTuple, TypeVar, cast
 
 import numpy as np
+from filelock import FileLock
 
 from .chemistry import describe_polymer
 from .constants import MAX_MSA_SEQS
+from .hmmer import _run_hmmer_search
 from .inputs import DNA, RNA, Chain, Complex, Ligand, Protein, Target, as_complex, expanded_chains
+from .pairing import paired_hits
 
 _Target = TypeVar("_Target", bound=Target)
+
+DEFAULT_PROTEIN_DBS: tuple[str, ...] = ("sbfd_hits", "uniref90_hits", "mgnify_hits")
+DEFAULT_RNA_DBS: tuple[str, ...] = ("rf95", "rc95")
+DEFAULT_CACHE_SUBDIR = "a3m"
+DEFAULT_HMMER_CPUS = 8
+DEFAULT_MAX_HITS_PER_DB = 9999
 
 
 def _entity_key(chain: Protein | RNA | DNA) -> tuple[str, str, bool]:
@@ -22,18 +35,151 @@ def _entity_key(chain: Protein | RNA | DNA) -> tuple[str, str, bool]:
     return chain.kind, chain.sequence, isinstance(chain, Protein) and chain.cyclic
 
 
-class MSASearch:
-    """Resolve existing unpaired A3Ms offline. No external search is performed.
+def _write_a3m_atomic(path: Path, query: str, hits: Sequence[tuple[str, str]]) -> None:
+    """Write an A3M file atomically so partial searches never corrupt cached files."""
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            tmp_path = Path(stream.name)
+            stream.write(f">query\n{query}\n")
+            for name, sequence in hits:
+                stream.write(f">{name}\n{sequence}\n")
+        _parse_a3m(tmp_path, tmp_path.read_bytes(), len(query))
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
-    Local hits use cache_dir/<protein|rna>/<sha256>.a3m. Hash the uppercase query
-    letters after replacing bracketed protein modifications by their query letters.
+
+def _a3m_records(path: Path, raw: bytes) -> list[tuple[str, str]]:
+    """Read (header, sequence) records from an A3M file."""
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"A3M {path} must contain UTF-8 text") from exc
+    records: list[tuple[str, list[str]]] = []
+    for line in content.replace("\x00", "\n").splitlines():
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        if text.startswith(">"):
+            records.append((text[1:].strip(), []))
+        elif records:
+            records[-1][1].append(text)
+    return [(header, "".join(parts)) for header, parts in records]
+
+
+class MSASearch:
+    """Resolve supplied A3Ms, then cache hits, then optional local searches.
+
+    With only cache_dir, a missing file raises FileNotFoundError. Pass msa_path
+    to search local FASTA databases on a miss. The cache defaults to msa_path/a3m.
+    Set pair=True to also resolve species-paired hits for multi-entity inputs.
     """
 
-    def __init__(self, *, cache_dir: str | os.PathLike[str]) -> None:
-        self.cache_dir = Path(cache_dir)
+    def __init__(
+        self,
+        *,
+        msa_path: str | os.PathLike[str] | None = None,
+        cache_dir: str | os.PathLike[str] | None = None,
+        pair: bool = False,
+    ) -> None:
+        if not isinstance(pair, bool):
+            raise TypeError("pair must be a boolean.")
+        self.pair = pair
+        self.msa_path = Path(msa_path) if msa_path is not None else None
+        if cache_dir is not None:
+            self.cache_dir = Path(cache_dir)
+        elif self.msa_path is not None:
+            self.cache_dir = self.msa_path / DEFAULT_CACHE_SUBDIR
+        else:
+            raise ValueError("Provide msa_path, cache_dir, or both.")
+
+    def _databases_for(self, kind: str) -> list[tuple[str, Path]]:
+        assert self.msa_path is not None
+        names = DEFAULT_RNA_DBS if kind == "rna" else DEFAULT_PROTEIN_DBS
+        available = [
+            (name, self.msa_path / f"{name}.fasta")
+            for name in names
+            if (self.msa_path / f"{name}.fasta").is_file()
+        ]
+        if not available:
+            expected = ", ".join(f"{name}.fasta" for name in names)
+            raise FileNotFoundError(
+                f"No {kind} sequence databases found in {self.msa_path} (expected {expected})."
+            )
+        return available
+
+    def _search_missing(self, kind: str, query: str, path: Path) -> None:
+        databases = self._databases_for(kind)
+        # All ranks resolve the same paths before joining the process group.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(path) + ".lock"):
+            if path.is_file():
+                return
+            affinity = getattr(os, "sched_getaffinity", None)
+            cores = len(affinity(0)) if affinity is not None else (os.cpu_count() or 1)
+            cpus = min(cores, DEFAULT_HMMER_CPUS)
+
+            def search(db: tuple[str, Path]) -> list[tuple[str, str]]:
+                name, database = db
+                return _run_hmmer_search(
+                    query,
+                    name,
+                    database,
+                    is_rna=kind == "rna",
+                    cpus=cpus,
+                    max_hits=DEFAULT_MAX_HITS_PER_DB,
+                )
+
+            # map preserves database order regardless of which worker finishes first.
+            with ThreadPoolExecutor(max_workers=min(len(databases), cores // cpus)) as pool:
+                hits = [hit for rows in pool.map(search, databases) for hit in rows]
+            if not hits:
+                warnings.warn(
+                    f"No {kind} hits found. Caching a query-only A3M at {path}.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            _write_a3m_atomic(path, query, hits)
+
+    def _complete_paired(self, assembly: Complex, entities: Sequence[Entity]) -> Complex:
+        polymers = [e for e in entities if e.kind in ("protein", "rna")]
+        if len(polymers) < 2:
+            return assembly
+
+        # Pairing depends on the actual rows, even for files inside the cache.
+        digest = hashlib.sha256()
+        files = []
+        for entity in polymers:
+            assert entity.path is not None
+            raw = entity.path.read_bytes()
+            digest.update(f"{entity.kind}:{entity.query}\n".encode("ascii"))
+            digest.update(hashlib.sha256(raw).digest())
+            files.append((entity.query, entity.path, raw))
+        path = self.cache_dir / "paired" / f"{digest.hexdigest()}.a3m"
+        query = "".join(e.query for e in polymers)
+        if self.msa_path is not None and not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with FileLock(str(path) + ".lock"):
+                if not path.is_file():
+                    inputs = [
+                        (sequence, _a3m_records(source, raw)[1:]) for sequence, source, raw in files
+                    ]
+                    hits = paired_hits(inputs, self.msa_path, seed=int(path.stem[-8:], 16))
+                    _write_a3m_atomic(path, query, hits)
+        _read_alignment(path, query, paired=True)
+        return replace(assembly, paired_a3m=path)
 
     def complete(self, target: _Target) -> _Target:
-        """Validate supplied and cached A3Ms. A missing file raises FileNotFoundError."""
+        """Resolve supplied and cached A3Ms, searching with HMMER when msa_path is set."""
         assembly = as_complex(target)
         supplied = {
             _entity_key(chain): chain.a3m
@@ -41,6 +187,8 @@ class MSASearch:
             if isinstance(chain, (Protein, RNA)) and chain.a3m is not None
         }
         chains: list[Chain] = []
+        missing: dict[tuple[str, str], Path] = {}
+        pending: list[int] = []
         for chain in assembly.chains:
             if isinstance(chain, (Protein, RNA)) and chain.a3m is None:
                 key = _entity_key(chain)
@@ -50,10 +198,25 @@ class MSASearch:
                     _, query = describe_polymer(chain.kind, chain.sequence)
                     digest = hashlib.sha256(query.encode("ascii")).hexdigest()
                     path = self.cache_dir / chain.kind / f"{digest}.a3m"
+                    if self.msa_path is not None and not path.exists():
+                        pending.append(len(chains))
+                        missing[(chain.kind, query)] = path
                 chain = replace(chain, a3m=path)
             chains.append(chain)
+
+        if missing:
+            # Validate all supplied paths (including paired files) and cache hits first.
+            available = list(chains)
+            for index in pending:
+                available[index] = assembly.chains[index]
+            load_alignments(replace(assembly, chains=tuple(available)))
+            for (kind, query), dest in missing.items():
+                self._search_missing(kind, query, dest)
+
         completed = replace(assembly, chains=tuple(chains))
-        load_alignments(completed)
+        alignments = load_alignments(completed)
+        if self.pair and completed.paired_a3m is None:
+            completed = self._complete_paired(completed, alignments.entities)
         return cast(_Target, completed if isinstance(target, Complex) else completed.chains[0])
 
 
@@ -64,24 +227,12 @@ class _Rows(NamedTuple):
 
 def _parse_a3m(path: Path, raw: bytes, width: int) -> _Rows:
     """Decode [row, column] letters and clipped insertions shared by adjacent sites."""
-    sequences: list[str] = []
-    try:
-        content = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"A3M {path} must contain UTF-8 text") from exc
-    for line in content.replace("\x00", "\n").splitlines():
-        text = line.strip()
-        if not text or text.startswith("#"):
-            continue
-        if text.startswith(">"):
-            sequences.append("")
-        elif sequences:
-            sequences[-1] += text
+    sequences = _a3m_records(path, raw)
     if not sequences:
         raise ValueError(f"Empty A3M file: {path}")
 
     letters, insertions = [], []
-    for index, sequence in enumerate(sequences):
+    for index, (_, sequence) in enumerate(sequences):
         aligned, gaps, count = [], [], 0
         for char in sequence:
             if char == "-" or "A" <= char <= "Z":
@@ -154,6 +305,18 @@ def _index_entities(target: Complex) -> tuple[list[Entity], list[int]]:
     return entities, chain_entities
 
 
+def _read_alignment(path: Path, query: str, *, paired: bool = False) -> _Rows:
+    rows = _parse_a3m(path, path.read_bytes(), len(query))
+    _check_query(rows, path, query, paired)
+    return rows
+
+
+def _check_query(rows: _Rows, path: Path, query: str, paired: bool) -> None:
+    if not np.array_equal(rows.letters[0], [ord(char) for char in query]):
+        label = "Paired A3M" if paired else "A3M"
+        raise ValueError(f"{label} query sequence mismatch in {path}")
+
+
 def load_alignments(target: Complex) -> Alignments:
     """Read each A3M once and verify query letters before any random draws."""
     entities, chain_entities = _index_entities(target)
@@ -161,13 +324,10 @@ def load_alignments(target: Complex) -> Alignments:
 
     def read(path: Path, query: str, *, paired: bool = False) -> _Rows:
         if path not in parsed:
-            raw = path.read_bytes()
-            parsed[path] = _parse_a3m(path, raw, len(query))
-        rows = parsed[path]
-        if not np.array_equal(rows.letters[0], [ord(char) for char in query]):
-            label = "Paired A3M" if paired else "A3M"
-            raise ValueError(f"{label} query sequence mismatch in {path}")
-        return rows
+            parsed[path] = _read_alignment(path, query, paired=paired)
+        else:
+            _check_query(parsed[path], path, query, paired)
+        return parsed[path]
 
     paired_columns, paired_queries = [], []
     for entity in entities:

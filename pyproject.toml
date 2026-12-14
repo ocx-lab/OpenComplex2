@@ -9,6 +9,7 @@ description = "OpenComplex2 structure prediction and ensemble sampling"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    "filelock>=3.13",
     "numpy>=1.24",
     "scipy>=1.10",
     # PyTorch Inductor imports setuptools when compiling native attention kernels.
@@ -17,6 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+msa = ["hmmer>=3.4.0.2", "lmdb>=2.2.0"]
 ligands = ["rdkit"]
 dev = ["pytest>=8", "ruff>=0.11"]
 

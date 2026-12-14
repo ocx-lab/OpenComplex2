@@ -75,18 +75,71 @@ ALY, MLZ, MLY and M3L.
   queries in order, omitting DNA and ligands. With `sym>1`, each input chain
   after `copies` expansion contributes separately, before global repetition.
   The JSON example above would use `ACDACDGU` at `sym=2`.
-* **Existing local hits** can be resolved explicitly with
-  `oc2.MSASearch(cache_dir="msa_cache").complete(target)`. Use the returned
-  target for prediction. Supplied files take priority. For each missing unpaired
-  file, the lookup path is `msa_cache/<protein|rna>/<digest>.a3m`, where
-  `digest = hashlib.sha256(query.encode("ascii")).hexdigest()`. Use the uppercase
-  query after mapping modified residues to letters. The lookup leaves paired
-  files unchanged. A missing hit raises `FileNotFoundError`. There is no search
-  service or automatic cache population in this version.
 
 The iterator fixes paths at the time of the call. Its first iteration reads the
 alignments. Each sample rebuilds features and samples up to 512 rows per channel,
 including the query. Start a new request to see changes to a file.
+
+## Local MSA search
+
+Use `completed = oc2.MSASearch(...).complete(target)` before prediction. This
+returns a new target with resolved paths. Ordinary `predict` and `sample` calls
+never launch a search. An explicit A3M path takes priority, even if it is
+invalid. Missing or malformed supplied files and invalid cache entries raise
+errors before any search. Only missing protein and RNA files are resolved.
+
+| Mode | Python constructor arguments | CLI flags |
+| --- | --- | --- |
+| Read existing cache only | `cache_dir="msa_cache"` | `--msa-cache-dir msa_cache` |
+| Search on cache miss | `msa_path="msa_db"` | `--msa-enabled --msa-path msa_db` |
+| Search with a separate cache | `msa_path="msa_db", cache_dir="msa_cache"` | `--msa-enabled --msa-path msa_db --msa-cache-dir msa_cache` |
+
+The default search cache is `<msa_path>/a3m`. Each chain uses
+`<cache_dir>/<protein|rna>/<digest>.a3m`, where
+`digest = hashlib.sha256(query.encode("ascii")).hexdigest()` for the uppercase
+query after mapping modifications to letters. Cache-only misses raise
+`FileNotFoundError`. Passing `--msa-path` alone leaves search disabled.
+
+Install `python -m pip install '.[msa]'` or put native HMMER executables on
+`PATH`. Supply at least one of the following FASTA files per missing chain type
+in `msa_path`. OC2 combines results in the order listed.
+
+| Type | Tool | FASTA filenames |
+| --- | --- | --- |
+| Protein | `jackhmmer` | `sbfd_hits.fasta`, `uniref90_hits.fasta`, `mgnify_hits.fasta` |
+| RNA | `nhmmer` | `rf95.fasta`, `rc95.fasta` |
+
+Up to 9,999 hits per database are retained in the cache. For local RNA hits
+that cover only part of the query, OC2 estimates the offset by counting
+matches across the aligned rows. Ties use the earliest offset. Supply an
+explicit A3M when you need a specific placement in a repetitive region.
+
+A successful search with no hits warns and caches the query alone. Tool failures
+and malformed alignments raise errors. Use a fresh cache directory after changing
+database contents, taxonomy or search software. For parallel jobs, share the
+same paths and a filesystem supporting file locks across ranks. The CLI resolves
+alignments before starting the process group.
+
+### Optional species pairing
+
+By default, supply `paired_a3m` yourself or leave the paired channel query-only.
+Set `pair=True` on `MSASearch` or add `--msa-pair` to resolve a missing paired file
+for two or more protein or RNA entities. A supplied paired file always wins.
+The paired cache key includes the ordered entity types, queries and unpaired
+A3M contents. Reuse the same option in cache-only mode to read
+`<cache_dir>/paired/<digest>.a3m`.
+
+Building a paired file requires `lmdb` (included in the `msa` extra) and both
+of these files in `msa_path`.
+
+* `taxonomy.mdb` is a single-file LMDB mapping hit identifiers to comma-separated
+  ASCII taxonomy IDs. The lookup ignores alignment coordinates after a slash and
+  maps the UniRef90 prefix to UniRef100.
+* `taxonomy_all.npz` contains the integer array `results` indexed by taxonomy ID,
+  with species IDs in zero-based column 7. Zero denotes an unknown species.
+
+The best matching hit per entity and species is retained. A paired row needs
+hits from at least two entities. Gaps fill missing partners.
 
 ## Sampling and reproducibility
 

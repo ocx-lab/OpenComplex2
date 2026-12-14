@@ -9,11 +9,12 @@ pull requests.
 ## Local checks
 
 From a checkout, activate a virtual environment with a suitable PyTorch build.
-The ligand extra enables the RDKit tests. CI also installs Gemmi to read the
-exported structures independently. Only the round-trip test needs Gemmi.
+The `ligands` extra enables RDKit tests. The `msa` extra runs HMMER on small,
+synthetic FASTA databases and checks species pairing. CI also installs Gemmi
+to read the exported structures independently.
 
 ```sh
-python -m pip install -e '.[dev,ligands]'
+python -m pip install -e '.[dev,ligands,msa]'
 ruff format --check .
 ruff check .
 python -m pytest -q

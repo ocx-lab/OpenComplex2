@@ -18,7 +18,7 @@ OpenComplex2 ([OC2](https://www.biorxiv.org/content/10.1101/2025.05.01.651643v2)
 
 You need a local copy of `oc2_params.pt`. The checkpoint is distributed separately.
 This development version has no public download link yet. The package never downloads
-weights, submits sequences to a service or searches a sequence database.
+weights or submits sequences to a service. You can opt in to local MSA search.
 
 ### Install
 
@@ -76,6 +76,36 @@ oc2 --ckpt oc2_params.pt --protein ACDEFGHIK:examples/protein.a3m
 On CPU append `--device cpu --no-compile`. The CLI prints a summary and writes
 one mmCIF file per sample, starting with `outputs/sample_0000.cif`. Repeating
 the command replaces the same file. Use `--out-dir` and `--prefix` to separate runs.
+
+### Search for missing alignments
+
+Install the optional tools with `python -m pip install '.[msa]'`. Supply a local
+FASTA database and a writable cache directory. For this small example, use
+`msa_db/uniref90_hits.fasta` as the database. A short query may yield no hits.
+
+```python
+import opencomplex2 as oc2
+
+target = oc2.Protein("ACDEFGHIK")
+search = oc2.MSASearch(msa_path="msa_db", cache_dir="msa_cache")
+completed = search.complete(target)
+print(completed.a3m)
+model = oc2.load_model("oc2_params.pt")
+result = model.predict(completed)
+```
+
+These commands run the same request with local search enabled and then with
+only the cached A3M. The second command needs no search tools or database.
+
+```sh
+oc2 --ckpt oc2_params.pt --protein ACDEFGHIK --msa-enabled --msa-path msa_db \
+    --msa-cache-dir msa_cache --out-dir searched
+oc2 --ckpt oc2_params.pt --protein ACDEFGHIK --msa-cache-dir msa_cache --out-dir offline
+```
+
+Supplied alignments take priority. Missing per-chain alignments use the cache
+before running HMMER. See [local search](docs/inference.md#local-msa-search)
+for database names, cache reuse, RNA and optional species pairing.
 
 ### Sample an ensemble and recompute one structure
 
