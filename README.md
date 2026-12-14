@@ -56,14 +56,16 @@ import opencomplex2 as oc2
 model = oc2.load_model("oc2_params.pt")
 protein = oc2.Protein("ACDEFGHIK", a3m="examples/protein.a3m")
 result = model.predict(protein)
-result.save_pdb("prediction.pdb")
+result.save_mmcif("prediction.cif")
 print(result.summary())
 ```
 
 The default device is CUDA. The first call may take longer while PyTorch compiles
 attention. On CPU, use `oc2.load_model("oc2_params.pt", device="cpu", compile=False)`.
-The example writes 70 atoms to `prediction.pdb`. To replace an existing file,
-pass `overwrite=True` to `save_pdb`.
+
+The example prints a summary and writes 70 atoms to `prediction.cif` in mmCIF
+format. To replace an existing file, pass `overwrite=True` to `save_mmcif`.
+For the same text in memory, read `result.mmcif`.
 
 ### Command line
 
@@ -71,9 +73,9 @@ pass `overwrite=True` to `save_pdb`.
 oc2 --ckpt oc2_params.pt --protein ACDEFGHIK:examples/protein.a3m
 ```
 
-On CPU append `--device cpu --no-compile`. The command prints a summary and writes
-`outputs/sample_0000.pdb`. Repeating the command replaces the same file.
-Use `--out-dir` and `--prefix` to separate runs.
+On CPU append `--device cpu --no-compile`. The CLI prints a summary and writes
+one mmCIF file per sample, starting with `outputs/sample_0000.cif`. Repeating
+the command replaces the same file. Use `--out-dir` and `--prefix` to separate runs.
 
 ### Sample an ensemble and recompute one structure
 
@@ -92,8 +94,9 @@ weights, settings and execution environment fixed, including the parallel grid.
 Bitwise equality is not guaranteed.
 
 `result.coordinates` contains unrounded coordinates in Å, in the same order as
-`result.atoms` and the PDB atom records. The metrics describe reconstruction.
-The PDB B-factor is fixed at 1.00 and carries no confidence estimate.
+`result.atoms` and the mmCIF `_atom_site` rows. The file rounds coordinates to
+three decimal places. The metrics describe reconstruction. The B-factor field
+`_atom_site.B_iso_or_equiv` is fixed at 1.00 and carries no confidence estimate.
 
 See the [inference guide](docs/inference.md) for complexes, A3Ms, sampling controls,
 diagnostics and parallel runs. [Contributor checks](CONTRIBUTING.md) run offline

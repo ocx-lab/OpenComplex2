@@ -92,7 +92,7 @@ def test_modified_residue_and_backbone_compression_preserve_cyclic_endpoints():
         random.seed(3)
         feats = features(target, compress_target=1)
     assert feats["n_tokens"] == 12  # A, CD, eight MSE atoms, FG, H
-    assert feats["cyclic_lens"] == [7]
+    assert feats["chains"][0].cyclic and len(feats["chains"][0].residues) == 7
     assert feats["single_atom"].tolist() == [False] * 2 + [True] * 8 + [False] * 2
     assert [atom[3] for atom in feats["asu_atoms"][0] if atom[0] == 4] == [
         "N",
@@ -111,10 +111,21 @@ def test_modified_residue_and_backbone_compression_preserve_cyclic_endpoints():
     assert torch.equal(feats["dense_exists"].bool(), feats["atom_indices"] >= 0)
 
 
-def test_pdb_serial_limit_counts_ter_records_before_allocating_pair_tensors():
-    target = Complex([Protein("A" * 399 + "G")], sym=50)
-    with pytest.raises(ValueError, match="100000 atom and TER"):
-        features(target)
+def test_large_assembly_keeps_only_asymmetric_unit_atoms_in_features():
+    target = Complex([RNA("G", copies=80)], sym=60)
+    feats = features(target)
+    # 110,400 exported atoms require only 80 tokens prior to symmetry expansion.
+    assert feats["n_tokens"] == len(feats["asu_atoms"]) == 80
+    assert feats["count"].tolist() == [60] * 80
+    assert target.sym * sum(map(len, feats["asu_atoms"])) == 110_400
+    assert feats["bonds"].shape == (80, 80)
+
+
+def test_unpaired_attention_separates_more_than_255_entities():
+    # Global symmetry gives each input copy its own entity and one MSA column here.
+    feats = features(Complex([Protein("A", copies=256)], sym=2))
+    assert feats["entity_id"].tolist() == list(range(256))
+    assert torch.equal(feats["unpaired_mask"], torch.eye(256, dtype=torch.bool))
 
 
 def test_ligand_copies_share_atom_order_but_have_distinct_entity_ids():

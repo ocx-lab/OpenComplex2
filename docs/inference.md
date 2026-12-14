@@ -54,8 +54,9 @@ Use `seq` for the sequence or SMILES. The optional fields are `copies` (default 
 The CLI keeps JSON order first. It then appends repeated flags in the order
 shown in the table, preserving order within each type. Copies expand at the
 original position. Global `sym` (CLI `--sym`, default 1, range 1–60) repeats
-the expanded assembly. PDB limits are 62 chains, 9,999 residues per polymer
-chain and 99,999 atom and TER records combined.
+the expanded assembly. Chains receive identifiers in output order, starting
+with A through Z, then AA, AB and so on. The mmCIF writer supports variable-width
+residue and atom numbers. Available memory still limits the size of a prediction.
 
 ## Supply alignments
 
@@ -106,12 +107,12 @@ Mix presets or codes with commas. Python also accepts integers and ordered seque
 With `spread="idp"`, indices 0, 1, 2 and 3 use 37, 41, 45 and 37. Pass the original
 spread and options when recomputing, even if only one structure is needed.
 
-Index zero follows the original single-file predictor. Later indices use NumPy
-`SeedSequence([seed, sample_index])` to derive independent streams. They may
-differ from subsequent outputs of the original script. Changing the sample count,
-stopping early or consuming random numbers between calls does not shift the
-remaining samples. Use the model sequentially. Overlapping calls in different
-threads are unsupported.
+Index zero uses the original single-file predictor's sampling stream. For each
+later index, OC2 derives an independent stream from NumPy's
+`SeedSequence([seed, sample_index])`. Those samples may differ from subsequent
+outputs of the original script. Changing the sample count, stopping early or
+consuming random numbers between calls does not shift the remaining samples.
+Use the model sequentially. Overlapping calls in different threads are unsupported.
 
 ## Control computation and memory
 
@@ -156,14 +157,40 @@ can change the ensemble.
 
 ## Read a prediction
 
-* `prediction.atoms[i]` identifies row `i` of the read-only float32
-  `coordinates` array, shaped `[atom, xyz]` in Å. TER and CONECT have no rows.
-  Atom metadata alone does not specify the full chemical topology.
-* `prediction.pdb` renders text on demand with three decimal places and a
-  final newline. `save_pdb(path)` requires an existing parent directory.
-* `summary()` returns a new JSON-compatible dictionary containing
-  `request_seed`, `sample_index`, `sp_size`, `spread`, `n_tokens` and four
-  diagnostics. Save the original input, A3Ms, weights and run settings separately.
+### Coordinates and mmCIF
+
+Use `prediction.coordinates` for the original, unrounded positions in Å. This
+read-only float32 array has shape `[atom, xyz]`. Row `i` corresponds to
+`prediction.atoms[i]` and the same row of the mmCIF `_atom_site` table. Residue
+numbers start at one in each chain.
+
+The standard installation includes mmCIF export. Read `prediction.mmcif` to
+render the text on demand. To write a file, call
+`prediction.save_mmcif("prediction.cif")`. The parent directory must exist.
+The method returns the file path and raises `FileExistsError` if the file
+already exists, unless you pass `overwrite=True`.
+
+The CLI writes a separate mmCIF file for each sample and replaces files with
+the same names. The first two default paths are `outputs/sample_0000.cif` and
+`outputs/sample_0001.cif`. Use `--out-dir` and `--prefix` to change them.
+
+Coordinates in the file have three decimal places. The value of
+`_atom_site.B_iso_or_equiv` is always 1.00 and conveys no confidence score.
+Each chain has its own `_struct_asym.id`. Copies of the same molecule share an
+`_entity.id`. Modified amino acids retain their sequence positions, even in
+`HETATM` rows. For each cyclic protein, `_struct_conn` records the bond between
+the first residue's N and the last residue's C.
+
+Ligands use the component name `UNL` with no polymer sequence position.
+Keep the original SMILES for ligand chemistry. The file provides coordinates
+and omits the internal ligand bond graph. Archival deposition requires
+additional metadata.
+
+### Reconstruction diagnostics
+
+`prediction.summary()` returns a new JSON-compatible dictionary containing
+`request_seed`, `sample_index`, `sp_size`, `spread`, `n_tokens` and four
+diagnostics. Save the original input, A3Ms, weights and run settings separately.
 
 | Diagnostic | Meaning |
 | --- | --- |

@@ -1,4 +1,4 @@
-"""Atom and motif dimensions fixed by the OC2 checkpoint and PDB format."""
+"""Atom and motif dimensions for OC2 inference."""
 
 ATOM_SLOTS = (
     "C CA CB CD CD1 CD2 CE CE1 CE2 CE3 CG CG1 CG2 CH2 CZ CZ2 CZ3 "
@@ -10,4 +10,3 @@ ATOM_TO_SLOT = {a: i + 1 for i, a in enumerate(ATOM_SLOTS)}
 
 SLOT_SIZE, NUM_SLOTS, GEOM_DIM = 67, 134, 536
 DENSE_ATOMS, MAX_MSA_SEQS = 32, 512
-PDB_CHAINS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"

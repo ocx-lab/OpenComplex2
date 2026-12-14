@@ -9,7 +9,8 @@ pull requests.
 ## Local checks
 
 From a checkout, activate a virtual environment with a suitable PyTorch build.
-The ligand extra lets you exercise RDKit tests as well.
+The ligand extra enables the RDKit tests. CI also installs Gemmi to read the
+exported structures independently. Only the round-trip test needs Gemmi.
 
 ```sh
 python -m pip install -e '.[dev,ligands]'
@@ -32,12 +33,14 @@ and CLI output, run
 python tests/verify_checkpoint.py oc2_params.pt --device cpu
 ```
 
-This check uses a short diffusion schedule and synthetic alignment. It exercises
-the real network and solver. It does not measure prediction accuracy. For a full
-run, follow the [quick start](README.md#run-a-prediction). Keep the same
-device, grid, precision, input and weights across comparisons. Investigate the
-first difference and measure repeatability on the same system before proposing
-a numerical tolerance.
+This check uses a short diffusion schedule and synthetic alignment. It compares
+atom order, unrounded coordinates and diagnostics across Python calls, then
+checks the CLI's mmCIF files against the Python output. It does not measure
+prediction accuracy. For a full run, follow the [quick start](README.md#run-a-prediction).
+
+Keep the device, grid, precision, input and weights fixed across comparisons.
+Investigate the first difference and measure repeatability on the same system
+before proposing a numerical tolerance.
 
 ## Where to start
 
@@ -51,5 +54,6 @@ a numerical tolerance.
   [diffusion.py](src/opencomplex2/diffusion.py) updates ordered pair tiles and
   [parallel.py](src/opencomplex2/parallel.py) implements their communication.
 * [solver.py](src/opencomplex2/solver.py) fits atom coordinates with gradients.
-  [prediction.py](src/opencomplex2/prediction.py) keeps only CPU results and
-  formats PDB text on demand.
+  [prediction.py](src/opencomplex2/prediction.py) keeps only CPU results.
+  [mmcif.py](src/opencomplex2/mmcif.py) generates the same rows for in-memory
+  text and streamed file output.

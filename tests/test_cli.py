@@ -1,4 +1,4 @@
-"""Parse real oc2 commands and write PDBs without loading trained weights."""
+"""Parse real oc2 commands and write mmCIF files without loading trained weights."""
 
 import json
 from pathlib import Path
@@ -10,6 +10,7 @@ import pytest
 
 import opencomplex2 as oc2
 from opencomplex2 import cli
+from opencomplex2.features import ChainInfo
 
 
 @pytest.fixture
@@ -32,14 +33,14 @@ def _prediction(index, spread, radius=None):
         metrics=oc2.Metrics(0.125, 0.75, "C", radius),
         atoms=(oc2.Atom("A", 1, "GLY", "CA", "C", False),),
         coordinates=np.array([[index, 0, 0]], dtype=np.float32),
-        _cyclic_lens=(0,),
+        _chains=(ChainInfo(1, "protein", ("GLY",), False),),
     )
 
 
 def test_defaults_and_overwrite(loader, capsys):
     prediction = _prediction(0, 30, radius=1.25)
     loader.return_value.sample.return_value = iter([prediction])
-    destination = Path("outputs/sample_0000.pdb")
+    destination = Path("outputs/sample_0000.cif")
     destination.parent.mkdir()
     destination.write_text("old result")
 
@@ -54,7 +55,7 @@ def test_defaults_and_overwrite(loader, capsys):
         spread="low",
         options=oc2.InferenceOptions(),
     )
-    assert destination.read_text() == prediction.pdb
+    assert destination.read_text() == prediction.mmcif
     assert "ca_rg=1.25A" in capsys.readouterr().out
 
 
@@ -104,7 +105,7 @@ def test_advanced_options_and_numbered_output(loader, capsys):
         ),
     )
     for index, result in enumerate(predictions):
-        assert Path(f"run/frame_{index:04d}.pdb").read_text() == result.pdb
+        assert Path(f"run/frame_{index:04d}.cif").read_text() == result.mmcif
     output = capsys.readouterr().out
     assert "spread=37" in output and "spread=41" in output
     assert "ca_rg=" not in output

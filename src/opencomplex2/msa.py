@@ -209,7 +209,8 @@ def sample_alignments(alignments: Alignments) -> tuple[Track, Track, np.ndarray]
             continue
         group += 1
         cols = entity.columns
-        group_ids[cols] = min(group, 255)
+        # Group IDs are compared for equality. Every non-DNA entity needs its own ID.
+        group_ids[cols] = group
         query_mask[cols] = 1
         rna_bit = 32 if entity.kind == "rna" else 0
         query[cols] = [ord(char) | rna_bit for char in entity.query]

@@ -30,17 +30,16 @@ def test_ordered_immutable_inputs_and_paths(tmp_path, monkeypatch):
     "constructor, error, message",
     [
         (lambda: Protein("A", copies=True), TypeError, "copies"),
-        (lambda: Protein("A", copies=63), ValueError, "copies"),
+        (lambda: Protein("A", copies=-1), ValueError, "copies"),
         (lambda: RNA("A", copies=0), ValueError, "copies"),
         (lambda: Protein("A[NLE]", cyclic=True), ValueError, "3 residues"),
         (lambda: Protein("AAAA", cyclic=1), TypeError, "boolean"),
         (lambda: Protein("A[UNK]"), ValueError, "residue"),
-        (lambda: DNA("A" * 10000), ValueError, "9999"),
         (lambda: RNA("AGT"), ValueError, "residue"),
         (lambda: Ligand(smiles=" "), ValueError, "smiles"),
         (lambda: Protein("A", a3m=7), TypeError, "a3m"),
         (lambda: Complex([RNA("A")], sym=61), ValueError, "sym"),
-        (lambda: Complex([Protein("A", copies=2)], sym=32), ValueError, "62"),
+        (lambda: Complex([Protein("A")], sym=0), ValueError, "sym"),
         (lambda: Complex([]), ValueError, "chain"),
         (lambda: Complex([Protein("C"), "A"]), TypeError, "chain"),
         (lambda: freeze_target([RNA("A")]), TypeError, "Complex"),
@@ -50,6 +49,17 @@ def test_ordered_immutable_inputs_and_paths(tmp_path, monkeypatch):
 def test_invalid_inputs(constructor, error, message):
     with pytest.raises(error, match=message):
         constructor()
+
+
+def test_long_chain_and_many_copies_share_one_query_in_json(tmp_path):
+    path = tmp_path / "large.json"
+    path.write_text(json.dumps([{"type": "protein", "seq": "A" * 10_000, "copies": 63}]))
+    target = Complex.from_json(path)
+    # Resolve the shared input without constructing a quadratic pair tensor.
+    alignments = load_alignments(target)
+    assert alignments.chain_entities == [0] * 63
+    assert len(alignments.entities) == 1
+    assert len(alignments.entities[0].residues) == 10_000
 
 
 def test_json_preserves_chain_order_and_working_directory(tmp_path, monkeypatch):

@@ -127,9 +127,9 @@ def _parser() -> argparse.ArgumentParser:
         "--out-dir",
         type=Path,
         default=Path("outputs"),
-        help="Output directory. Existing PDB files are replaced.",
+        help="Output directory. Existing mmCIF files are replaced.",
     )
-    runtime.add_argument("--prefix", default="sample", help="PDB filename prefix.")
+    runtime.add_argument("--prefix", default="sample", help="mmCIF filename prefix.")
     return parser
 
 
@@ -169,7 +169,7 @@ def _run(args: argparse.Namespace) -> None:
         if not model.is_master:
             continue
         index = result.sample_index
-        path = result.save_pdb(args.out_dir / f"{args.prefix}_{index:04d}.pdb", overwrite=True)
+        path = result.save_mmcif(args.out_dir / f"{args.prefix}_{index:04d}.cif", overwrite=True)
         metrics = result.metrics
         radius = f" ca_rg={metrics.ca_rg:.2f}A" if metrics.ca_rg is not None else ""
         print(
@@ -181,7 +181,7 @@ def _run(args: argparse.Namespace) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Write one PDB per sample on rank zero."""
+    """Write one mmCIF file per sample on rank zero."""
     parser = _parser()
     args = parser.parse_args(argv)
     initialized = dist.is_initialized()

@@ -380,5 +380,5 @@ def reconstruct(
         ),
         atoms=atoms,
         coordinates=coordinates,
-        _cyclic_lens=tuple(feats["cyclic_lens"]) * feats["sym_multiplier"],
+        _chains=tuple(feats["chains"]) * feats["sym_multiplier"],
     )

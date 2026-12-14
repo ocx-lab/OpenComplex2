@@ -1,4 +1,4 @@
-"""Residue templates and ligand graphs in model and PDB order."""
+"""Residue templates and ligand graphs in model and output order."""
 
 from __future__ import annotations
 
@@ -93,12 +93,12 @@ RES_MAPS = {
 RES_MAPS["protein"].update({f"[{name}]": name for name in _MODIFIED_AA})
 
 
-def _make_template(pdb_str: str, bond_str: str, frame: tuple[str, ...], link: tuple[str, str]):
-    pdb_atoms = pdb_str.split()
-    pdb_ord = {a: i for i, a in enumerate(pdb_atoms)}
-    ordered = [*frame, *(a for a in pdb_atoms if a not in frame)]
+def _make_template(atom_names: str, bond_str: str, frame: tuple[str, ...], link: tuple[str, str]):
+    export_atoms = atom_names.split()
+    export_order = {a: i for i, a in enumerate(export_atoms)}
+    ordered = [*frame, *(a for a in export_atoms if a not in frame)]
     loc = {a: i for i, a in enumerate(ordered)}
-    atoms = tuple((a, a[0], pdb_ord[a], ATOM_TO_SLOT[a]) for a in ordered)
+    atoms = tuple((a, a[0], export_order[a], ATOM_TO_SLOT[a]) for a in ordered)
     bonds = tuple((loc[u], loc[v]) for u, v in (b.split("-") for b in bond_str.split()))
     return atoms, bonds, loc[link[0]], loc[link[1]]
 

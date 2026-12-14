@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import ClassVar, TypeAlias
 
 from .chemistry import describe_polymer
-from .constants import PDB_CHAINS
 from .options import DEFAULT_SYMMETRY, positive_int
 
 _Path: TypeAlias = str | os.PathLike[str]
@@ -25,12 +24,6 @@ def _check_path(name: str, path: _Path | None) -> None:
         raise ValueError(f"{name} must be a nonempty path")
 
 
-def _check_copies(copies: int) -> None:
-    positive_int("copies", copies)
-    if copies > len(PDB_CHAINS):
-        raise ValueError(f"copies cannot exceed {len(PDB_CHAINS)} PDB chains")
-
-
 def _nonempty(name: str, text: str) -> str:
     if not isinstance(text, str):
         raise TypeError(f"{name} must be a string")
@@ -42,8 +35,6 @@ def _nonempty(name: str, text: str) -> str:
 def _sequence(kind: str, sequence: str, cyclic: bool = False) -> str:
     sequence = _nonempty(f"{kind} sequence", sequence).upper()
     residues, _ = describe_polymer(kind, sequence)
-    if len(residues) > 9999:
-        raise ValueError("Chain exceeds the PDB limit of 9999 residues")
     if cyclic and len(residues) < 3:
         raise ValueError("Cyclic proteins require at least 3 residues")
     return sequence
@@ -61,7 +52,7 @@ class Protein:
     cyclic: bool = False
 
     def __post_init__(self) -> None:
-        _check_copies(self.copies)
+        positive_int("copies", self.copies)
         _check_path("a3m", self.a3m)
         if not isinstance(self.cyclic, bool):
             raise TypeError("cyclic must be a boolean")
@@ -79,7 +70,7 @@ class RNA:
     copies: int = 1
 
     def __post_init__(self) -> None:
-        _check_copies(self.copies)
+        positive_int("copies", self.copies)
         _check_path("a3m", self.a3m)
         object.__setattr__(self, "sequence", _sequence(self.kind, self.sequence))
 
@@ -94,7 +85,7 @@ class DNA:
     copies: int = 1
 
     def __post_init__(self) -> None:
-        _check_copies(self.copies)
+        positive_int("copies", self.copies)
         object.__setattr__(self, "sequence", _sequence(self.kind, self.sequence))
 
 
@@ -107,7 +98,7 @@ class Ligand:
     copies: int = 1
 
     def __post_init__(self) -> None:
-        _check_copies(self.copies)
+        positive_int("copies", self.copies)
         object.__setattr__(self, "smiles", _nonempty("smiles", self.smiles))
 
 
@@ -140,9 +131,6 @@ class Complex:
         positive_int("sym", sym)
         if sym > 60:
             raise ValueError("sym must be in [1, 60]")
-        count = sym * sum(chain.copies for chain in ordered)
-        if count > len(PDB_CHAINS):
-            raise ValueError(f"Total chains {count} exceeds the PDB limit of {len(PDB_CHAINS)}")
         object.__setattr__(self, "chains", ordered)
         object.__setattr__(self, "paired_a3m", paired_a3m)
         object.__setattr__(self, "sym", sym)

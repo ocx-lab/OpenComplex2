@@ -1,4 +1,4 @@
-"""Check reconstruction, atom correspondence and exact fixed-column output."""
+"""Check reconstruction, atom correspondence and mmCIF output."""
 
 import json
 
@@ -8,6 +8,7 @@ import torch
 
 from opencomplex2 import solver
 from opencomplex2.constants import DENSE_ATOMS, GEOM_DIM
+from opencomplex2.features import ChainInfo
 from opencomplex2.parallel import PairGrid
 from opencomplex2.prediction import Atom, Prediction
 
@@ -33,7 +34,10 @@ def _features():
             ],
             [(1, 0, "UNL", "CL1", "CL", 1, 0)],
         ],
-        "cyclic_lens": [3, 0],
+        "chains": [
+            ChainInfo(1, "protein", ("GLY", "MSE", "ALA"), True),
+            ChainInfo(2, "smiles", (), False),
+        ],
         "motif_bonds": [],
     }
 
@@ -69,22 +73,17 @@ def test_export_order_precision_and_cyclization(prediction):
     np.testing.assert_array_equal(prediction.coordinates, expected, strict=True)
     with pytest.raises(ValueError, match="read-only"):
         prediction.coordinates[0, 0] = 0
-    records = (
-        "ATOM      1  N   GLY A   1       1.123  -2.000   3.000  1.00  1.00           N",
-        "HETATM    2  CA  MSE A   2      10.000  11.000  12.000  1.00  1.00           C",
-        "ATOM      3  C   ALA A   3      13.000  14.000  15.000  1.00  1.00           C",
-        "TER       4      ALA A   3",
-        "HETATM    5 CL1  UNL B   1      16.000  17.000  18.000  1.00  1.00          CL",
-        "TER       6      UNL B   1",
-        "CONECT    1    3",
-        "CONECT    3    1",
-        "END",
-    )
-    assert prediction.pdb == "".join(record.ljust(80) + "\n" for record in records)
+    text = prediction.mmcif
+    assert text.startswith("data_OC2\n") and text.endswith("#\n")
+    assert "ATOM 1 N N . GLY A 1 1 ? 1.123 -2.000 3.000" in text
+    assert "HETATM 2 C CA . MSE A 1 2 ? 10.000 11.000 12.000" in text
+    assert "HETATM 4 CL CL1 . UNL B 2 . ? 16.000 17.000 18.000" in text
+    assert "covale1 covale A ALA 3 C" in text
+    assert "A GLY 1 N" in text
 
 
-def test_summary_is_independent_and_needs_no_pdb(prediction, monkeypatch):
-    monkeypatch.setattr(Prediction, "pdb", property(lambda _: pytest.fail("unexpected PDB")))
+def test_summary_is_independent_and_needs_no_mmcif(prediction, monkeypatch):
+    monkeypatch.setattr(Prediction, "mmcif", property(lambda _: pytest.fail("unexpected mmCIF")))
     row = prediction.summary()
     assert json.loads(json.dumps(row)) == {
         "request_seed": 7,
@@ -104,17 +103,17 @@ def test_summary_is_independent_and_needs_no_pdb(prediction, monkeypatch):
 
 
 def test_save_protects_existing_files(prediction, tmp_path):
-    path = tmp_path / "sample.pdb"
-    assert prediction.save_pdb(str(path)) == path
-    assert path.read_text() == prediction.pdb
+    path = tmp_path / "sample.cif"
+    assert prediction.save_mmcif(str(path)) == path
+    assert path.read_text() == prediction.mmcif
     path.write_text("keep")
     with pytest.raises(FileExistsError):
-        prediction.save_pdb(path)
+        prediction.save_mmcif(path)
     assert path.read_text() == "keep"
-    prediction.save_pdb(path, overwrite=True)
-    assert path.read_text() == prediction.pdb
+    prediction.save_mmcif(path, overwrite=True)
+    assert path.read_text() == prediction.mmcif
     with pytest.raises(FileNotFoundError):
-        prediction.save_pdb(tmp_path / "missing" / path.name)
+        prediction.save_mmcif(tmp_path / "missing" / path.name)
 
 
 def test_assign_copies_before_export(monkeypatch):
@@ -130,13 +129,14 @@ def test_assign_copies_before_export(monkeypatch):
     assert result.metrics.valid_bonds_ratio == 1.0
     assert result.metrics.ca_rg is None
     np.testing.assert_array_equal(result.coordinates[[1, 2, 5, 6], 0], [1, 2, 12, 10])
-    assert "CONECT    7    9" in result.pdb
+    assert "covale2 covale C ALA 3 C" in result.mmcif
+    assert "C GLY 1 N" in result.mmcif
 
 
 def test_solver_gradients_and_single_chain_radius():
     feats = _features()
     feats["asu_atoms"] = [[(1, 1, "MSE", "CA", "C", 0, 0), (2, 1, "GLY", "CA", "C", 1, 0)]]
-    feats["cyclic_lens"] = [0]
+    feats["chains"] = [ChainInfo(1, "protein", ("MSE", "GLY"), False)]
     precision = torch.get_float32_matmul_precision()
     with torch.random.fork_rng(devices=[]), torch.no_grad():
         torch.random.default_generator.manual_seed(7)

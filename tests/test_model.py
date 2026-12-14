@@ -199,9 +199,9 @@ def test_batch_prefix_and_direct_index_after_unrelated_calls(predictor):
         assert before == _states()
 
     prefix = predictor.sample(target, num_samples=10, spread="idp")
-    assert next(prefix).pdb == first.pdb
-    assert next(prefix).pdb == second.pdb
-    assert first.pdb != second.pdb
+    assert next(prefix).mmcif == first.mmcif
+    assert next(prefix).mmcif == second.mmcif
+    assert first.mmcif != second.mmcif
     with patch.object(model, "sample_geometry", wraps=model.sample_geometry) as denoise:
         direct = predictor.predict(target, spread="idp", sample_index=1)
         assert direct.summary() == second.summary()
@@ -233,4 +233,4 @@ def test_second_failure_releases_state_and_keeps_first_result(predictor, monkeyp
         assert isinstance(error.value.__cause__, torch.OutOfMemoryError)
         assert list(samples) == []
     assert before == _states()
-    assert predictor.predict(target).pdb == first.pdb
+    assert predictor.predict(target).mmcif == first.mmcif

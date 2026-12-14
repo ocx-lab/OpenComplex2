@@ -28,9 +28,19 @@ class _Token:
     chain_idx: int
     entity_id: int
     msa_col: int
-    atoms: tuple[tuple[str, str, int, int], ...]  # name, element, PDB order, sparse slot
+    atoms: tuple[tuple[str, str, int, int], ...]  # name, element, export order, sparse slot
     intra_bonds: tuple[tuple[int, int], ...]
     achiral: bool = False
+
+
+@dataclass(frozen=True)
+class ChainInfo:
+    """One output chain. Copies share a chemical entity even with separate MSA columns."""
+
+    entity_id: int
+    kind: str
+    residues: tuple[str, ...]
+    cyclic: bool
 
 
 @dataclass
@@ -39,7 +49,7 @@ class _Graph:
     # Two tokens, their local atom indices, bond class and whether direction is symmetric.
     bonds: list[tuple[int, int, int, int, int, bool]] = field(default_factory=list)
     intervals: list[_Interval] = field(default_factory=list)
-    cyclic_lengths: list[int] = field(default_factory=list)
+    chains: list[ChainInfo] = field(default_factory=list)
 
     def add_atoms(self, atoms, bonds, name, res_idx, chain_idx, entity_id, msa_col) -> None:
         """Modified residues and ligands contribute one token per heavy atom."""
@@ -113,12 +123,18 @@ def _tokenize(target: Complex, alignments: Alignments, smiles_rng: random.Random
     graph = _Graph()
     # Reuse the same stereochemistry across copies within this sample only.
     ligands = {}
+    output_entities: dict[tuple[str, str, bool], int] = {}
     for chain_idx, chain in enumerate(expanded_chains(target)):
         start = len(graph.tokens)
         entity_id = alignments.chain_entities[chain_idx]
         entity = alignments.entities[entity_id]
         cyclic = isinstance(chain, Protein) and chain.cyclic
-        graph.cyclic_lengths.append(len(entity.residues) if cyclic else 0)
+        # Model entities distinguish some copies for alignment and noise sampling.
+        # Output entities group copies by molecular identity, independently of their MSAs.
+        identity = chain.smiles if isinstance(chain, Ligand) else chain.sequence
+        key = (chain.kind, identity, cyclic)
+        output_id = output_entities.setdefault(key, len(output_entities) + 1)
+        graph.chains.append(ChainInfo(output_id, chain.kind, entity.residues, cyclic))
         if isinstance(chain, Ligand):
             if chain.smiles not in ligands:
                 ligands[chain.smiles] = parse_smiles(chain.smiles, smiles_rng.getrandbits(31))
@@ -127,12 +143,6 @@ def _tokenize(target: Complex, alignments: Alignments, smiles_rng: random.Random
         else:
             graph.add_polymer(chain_idx, entity_id, entity, cyclic)
         graph.add_intervals(start, 2 if isinstance(chain, Protein) else 1, cyclic)
-    # Reserve one TER record per chain before allocating any quadratic tensors.
-    count = target.sym * (
-        sum(len(token.atoms) for token in graph.tokens) + len(graph.cyclic_lengths)
-    )
-    if count > 99999:
-        raise ValueError(f"{count} atom and TER records exceed the PDB serial limit of 99999")
     return graph
 
 
@@ -194,7 +204,7 @@ def _pack_atoms(
     sparse_exists = torch.zeros((n_tokens, NUM_SLOTS), dtype=torch.float32)
     atom_indices = torch.full((n_tokens, DENSE_ATOMS), -1, dtype=torch.long)
     token_to_motif: list[tuple[int, int]] = [(-1, 0)] * len(graph.tokens)
-    asu_atoms = [[] for _ in graph.cyclic_lengths]
+    asu_atoms = [[] for _ in graph.chains]
     intra_bonds = []
     for motif, (start, end, max_size) in enumerate(motifs):
         stride = DENSE_ATOMS // max_size
@@ -238,7 +248,7 @@ def _pack_atoms(
         "dense_exists": (atom_indices >= 0).float().to(device),
         "asu_atoms": asu_atoms,
         "motif_bonds": motif_bonds,
-        "cyclic_lens": graph.cyclic_lengths,
+        "chains": graph.chains,
     }
 
 

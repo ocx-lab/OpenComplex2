@@ -5,5 +5,5 @@ import opencomplex2 as oc2
 model = oc2.load_model("oc2_params.pt")
 protein = oc2.Protein("ACDEFGHIK", a3m="examples/protein.a3m")
 result = model.predict(protein)
-result.save_pdb("prediction.pdb")
+result.save_mmcif("prediction.cif")
 print(result.summary())

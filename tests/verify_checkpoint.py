@@ -50,7 +50,7 @@ def verify(checkpoint: Path, device: str, output: Path) -> None:
         if sample.atoms != direct.atoms or sample.summary() != direct.summary():
             raise RuntimeError(f"Atom order or diagnostics differ at index {i}.")
         np.testing.assert_array_equal(sample.coordinates, direct.coordinates)
-        if sample.pdb != (output / f"sample_{i:04d}.pdb").read_text(encoding="ascii"):
+        if sample.mmcif != (output / f"sample_{i:04d}.cif").read_text(encoding="ascii"):
             raise RuntimeError(f"CLI output differs at index {i}.")
         print(f"Exact match at index {i} for {len(sample.atoms)} atoms.")
 
