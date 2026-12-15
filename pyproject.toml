@@ -5,10 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "opencomplex2"
 version = "2.5.0"
+authors = [{ name = "OpenComplex Team" }]
 description = "OpenComplex2 structure prediction and ensemble sampling"
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
 keywords = ["structure prediction", "biomolecular complexes", "ensemble sampling"]
 classifiers = [
