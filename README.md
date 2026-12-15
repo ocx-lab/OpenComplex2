@@ -5,7 +5,7 @@
 <h1 align="center">OpenComplex2</h1>
 
 <p align="center">
-  <a href="https://www.biorxiv.org/content/10.1101/2025.05.01.651643v2">OC2 Paper (bioRxiv)</a> ·
+  <a href="https://www.biorxiv.org/content/10.1101/2025.05.01.651643v2">OC2 Technical Report (bioRxiv)</a> ·
   OC2.5 Paper (coming soon) ·
   <a href="https://huggingface.co/ocxlabs/OpenComplex2">Model weights (v2.5)</a>
   <br>
@@ -238,17 +238,15 @@ and token compression options.
 ## Citation
 
 If you use OpenComplex2 (including the v2.5 model and software) in your research,
-please cite the OpenComplex2 preprint below. The companion paper for OpenComplex2 v2.5
-will be added upon release.
+please cite the OpenComplex2 technical report below. The companion paper for
+OpenComplex2 v2.5 will be added upon release.
 
 ```bibtex
-@article{opencomplex2025towards,
+@techreport{opencomplex2025towards,
   title={Towards Unraveling Biomolecular Conformational Landscapes with a Generative Foundation Model},
-  author={OpenComplex Team},
-  journal={bioRxiv},
-  pages={2025--05},
+  author={{OpenComplex Team}},
+  institution={bioRxiv},
   year={2025},
-  publisher={Cold Spring Harbor Laboratory},
   doi={10.1101/2025.05.01.651643},
   url={https://www.biorxiv.org/content/10.1101/2025.05.01.651643v2}
 }

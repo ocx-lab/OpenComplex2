@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use OpenComplex2 in your research, please cite the following paper."
+message: "If you use OpenComplex2 in your research, please cite the following technical report."
 type: software
 title: OpenComplex2
 authors:
@@ -8,12 +8,12 @@ version: "2.5.0"
 license: Apache-2.0
 repository-code: "https://github.com/ocx-lab/OpenComplex2"
 preferred-citation:
-  type: article
+  type: report
   title: Towards Unraveling Biomolecular Conformational Landscapes with a Generative Foundation Model
   authors:
     - name: OpenComplex Team
-  journal: bioRxiv
+  institution:
+    name: bioRxiv
   year: 2025
-  publisher:
-    name: Cold Spring Harbor Laboratory
+  doi: "10.1101/2025.05.01.651643"
   url: "https://www.biorxiv.org/content/10.1101/2025.05.01.651643v2"
