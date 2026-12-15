@@ -3,4 +3,5 @@ include CONTRIBUTING.md
 include docs/inference.md
 include examples/complex.json examples/predict.py examples/protein.a3m examples/sample_ensemble.py
 include img/logo.png img/oc2_overview.png
+include img/Fig1_full.png img/Fig1_full.pdf
 include tests/verify_checkpoint.py

@@ -1,54 +1,99 @@
-![header](img/logo.png)
-# OpenComplex2
-OpenComplex2 ([OC2](https://www.biorxiv.org/content/10.1101/2025.05.01.651643v2)) is a generative foundation model that bridges static structure prediction and dynamic ensemble modeling of biomolecular systems. Unlike traditional structure prediction methods that focus solely on a single conformation, OC2 can efficiently sample thermodynamically relevant conformational ensembles, providing insights into molecular function that static structures alone cannot capture.
+<p align="center">
+  <img src="img/logo.png" width="420" alt="OpenComplex">
+</p>
 
-![overview](img/oc2_overview.png)
+<h1 align="center">OpenComplex2</h1>
+
+<p align="center">
+  <a href="https://www.biorxiv.org/content/10.1101/2025.05.01.651643v2">Paper</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#ensembles-and-reproducibility">Ensembles</a> ·
+  <a href="#complexes-and-alignments">Complexes</a> ·
+  <a href="#sequence-parallelism">Sequence parallelism</a> ·
+  <a href="docs/inference.md">Inference guide</a>
+</p>
+
+**OpenComplex2 (OC2)** is a generative foundation model for biomolecular structure
+prediction and conformational ensemble sampling. Use the Python API or command
+line to turn sequences and ligand SMILES into 3D structures in mmCIF format.
 
 ## Key Features
-📊 Equilibrium Ensemble Sampling
-* NMR-Validated Distributions: Accurately reproduces experimentally determined conformational ensembles
-* MD-Comparable Sampling: Achieves sampling quality comparable to millisecond-scale molecular dynamics simulations at a fraction of the computational cost
 
-🧬 High-Accuracy Structure Prediction
-* State-of-the-Art Accuracy: Competitive with specialized structure prediction tools on standard benchmarks
-* Ultra-Large Assemblies: Efficiently models assemblies exceeding 15,000 residues through symmetry-aware optimizations
-* Precise Small Molecule Modeling: Accurate stereochemical modeling of ligands and identification of multiple binding modes
+- **All-atom structures.** OC2 models proteins, RNA, DNA and small-molecule
+  ligands together, from individual chains to multicomponent complexes.
+- **Conformational ensembles.** Repeated sampling explores alternative shapes
+  of a molecule and arrangements of chains in a complex. Sample indices do
+  not represent time.
+- **Trunk-free diffusion.** The network refines relative geometry at every
+  denoising step. A separate solver converts that geometry into 3D coordinates.
 
-## Run a prediction
+[![OpenComplex2 research overview and architecture. Panel d shows how the diffusion network and structure solver generate atomic coordinates.](img/Fig1_full.png)](img/Fig1_full.pdf)
 
-You need a local copy of `oc2_params.pt`. The checkpoint is distributed separately.
-This development version has no public download link yet. The package never downloads
-weights or submits sequences to a service. You can opt in to local MSA search.
+*Panel d shows the OC2 architecture. Panel c illustrates downstream analyses
+outside this inference package. [View the full figure (PDF)](img/Fig1_full.pdf).*
+
+## Quick start
+
+> **Model weights** · Inference requires a local `oc2_params.pt`. The checkpoint
+> is distributed separately and has no public download link yet. You can
+> install OC2 and run `oc2 --help` without it.
 
 ### Install
 
-Create a virtual environment with Python 3.10 or newer from the repository root.
+Use **Python 3.10+** and **PyTorch 2.6+** (2.10 recommended). From the repository
+root, create a virtual environment.
 
 ```sh
 python -m venv .venv
 source .venv/bin/activate
 ```
 
-Install PyTorch 2.10 or newer for your device in this environment. Use a CUDA
-build for GPU inference. CPU inference works for small examples and can be slow.
-Then install OC2 and check the command-line entry point.
+Install [PyTorch for your device](https://pytorch.org/get-started/locally/) in
+that environment. Choose a CUDA build for GPU inference. Then install OC2.
 
 ```sh
 python -m pip install .
+oc2 --version
 oc2 --help
 ```
 
-For ligands, install with `python -m pip install '.[ligands]'` to include RDKit.
-Place the checkpoint in the working directory for the examples below. To verify your
-copy, run `shasum -a 256 oc2_params.pt` or `sha256sum oc2_params.pt`. The expected
-SHA-256 is `6ab328216647e38d1370e3d73d7997d3f481657de6a3220a5f9388a1a1f087a3`.
-Verification is manual. Loading checks all model keys and shapes.
+Place `oc2_params.pt` in the repository root for these examples. OC2 never
+downloads weights or sends sequences to a remote service.
 
-### Python
+<details>
+<summary>Verify the checkpoint with SHA-256</summary>
 
-Run [examples/predict.py](examples/predict.py) from the repository root, or paste
-the following into Python. The [small synthetic alignment](examples/protein.a3m)
-exercises A3M parsing. Its rows are illustrative.
+Run `sha256sum oc2_params.pt` on Linux or `shasum -a 256 oc2_params.pt` on
+macOS. Compare the digest with the value below. OC2 does not check it automatically.
+
+```text
+6ab328216647e38d1370e3d73d7997d3f481657de6a3220a5f9388a1a1f087a3
+```
+
+</details>
+
+### Run a prediction
+
+Run either example from the repository root. Both use a nine-residue protein
+with a [synthetic alignment](examples/protein.a3m). No database is required.
+OC2 defaults to CUDA. The first call may take longer while PyTorch compiles
+attention. CPU inference can be slow even for this small example.
+
+#### Command line
+
+```sh
+oc2 --ckpt oc2_params.pt --protein ACDEFGHIK:examples/protein.a3m
+```
+
+The CLI prints a summary and writes 70 atoms to **`outputs/sample_0000.cif`**.
+Rerunning the command replaces the file. Use `--out-dir` for the directory
+and `--prefix` for the filename prefix. For CPU inference, append
+`--device cpu --no-compile` to any single-process `oc2` command.
+
+#### Python API
+
+Load the model once and reuse it across requests. On CPU, pass
+`device="cpu", compile=False` to `oc2.load_model`.
 
 ```python
 import opencomplex2 as oc2
@@ -60,77 +105,85 @@ result.save_mmcif("prediction.cif")
 print(result.summary())
 ```
 
-The default device is CUDA. The first call may take longer while PyTorch compiles
-attention. On CPU, use `oc2.load_model("oc2_params.pt", device="cpu", compile=False)`.
+This snippet and [examples/predict.py](examples/predict.py) write
+`prediction.cif`. By default, `save_mmcif` refuses to replace an existing file.
+Pass `overwrite=True` to replace it.
 
-The example prints a summary and writes 70 atoms to `prediction.cif` in mmCIF
-format. To replace an existing file, pass `overwrite=True` to `save_mmcif`.
-For the same text in memory, read `result.mmcif`.
+Use `result.coordinates` for unrounded positions in Å, in the order of
+`result.atoms`, or `result.mmcif` for the file contents in memory. The
+[summary metrics](docs/inference.md#reconstruction-diagnostics) describe
+reconstruction. The mmCIF B-factor column is fixed at 1.00 and conveys no confidence score.
 
-### Command line
+## Ensembles and reproducibility
 
-```sh
-oc2 --ckpt oc2_params.pt --protein ACDEFGHIK:examples/protein.a3m
-```
-
-On CPU append `--device cpu --no-compile`. The CLI prints a summary and writes
-one mmCIF file per sample, starting with `outputs/sample_0000.cif`. Repeating
-the command replaces the same file. Use `--out-dir` and `--prefix` to separate runs.
-
-### Search for missing alignments
-
-Install the optional tools with `python -m pip install '.[msa]'`. Supply a local
-FASTA database and a writable cache directory. For this small example, use
-`msa_db/uniref90_hits.fasta` as the database. A short query may yield no hits.
-
-```python
-import opencomplex2 as oc2
-
-target = oc2.Protein("ACDEFGHIK")
-search = oc2.MSASearch(msa_path="msa_db", cache_dir="msa_cache")
-completed = search.complete(target)
-print(completed.a3m)
-model = oc2.load_model("oc2_params.pt")
-result = model.predict(completed)
-```
-
-These commands run the same request with local search enabled and then with
-only the cached A3M. The second command needs no search tools or database.
+The CLI writes one mmCIF file per sample. This command requests three samples
+and cycles through the [spread settings](docs/inference.md#choose-a-spread-and-seed)
+in the `idp` preset.
 
 ```sh
-oc2 --ckpt oc2_params.pt --protein ACDEFGHIK --msa-enabled --msa-path msa_db \
-    --msa-cache-dir msa_cache --out-dir searched
-oc2 --ckpt oc2_params.pt --protein ACDEFGHIK --msa-cache-dir msa_cache --out-dir offline
+oc2 --ckpt oc2_params.pt --protein ACDEFGHIK:examples/protein.a3m \
+    --num-samples 3 --seed 7 --spread idp --out-dir outputs/ensemble
 ```
 
-Supplied alignments take priority. Missing per-chain alignments use the cache
-before running HMMER. See [local search](docs/inference.md#local-msa-search)
-for database names, cache reuse, RNA and optional species pairing.
-
-### Sample an ensemble and recompute one structure
-
-Reuse the loaded model. The iterator computes one structure each time it advances.
+Reuse `model` and `protein` from the [Python example](#python-api).
+`model.predict` requests index zero by default. Use `model.sample` to advance
+one structure at a time, starting at zero.
 
 ```python
-for frame in model.sample(protein, num_samples=4, seed=7, spread="idp"):
+for frame in model.sample(protein, num_samples=3, seed=7, spread="idp"):
     print(frame.sample_index, frame.spread, frame.metrics.ca_rg)
 
-third = model.predict(protein, seed=7, sample_index=2, spread="idp")
+second = model.predict(protein, seed=7, sample_index=1, spread="idp")
 ```
 
-Keep the original seed and zero-based index to recompute a sample directly.
-No earlier samples or log files are required. Keep the inputs, alignment rows,
-weights, settings and execution environment fixed, including the parallel grid.
-Bitwise equality is not guaranteed.
+The last line recomputes the second structure (`outputs/ensemble/sample_0001.cif`)
+without generating the first. The pair **`(seed, sample_index)`** identifies
+a sample independently of the total count.
 
-`result.coordinates` contains unrounded coordinates in Å, in the same order as
-`result.atoms` and the mmCIF `_atom_site` rows. The file rounds coordinates to
-three decimal places. The metrics describe reconstruction. The B-factor field
-`_atom_site.B_iso_or_equiv` is fixed at 1.00 and carries no confidence estimate.
+Keep the inputs, alignments, weights, original spread and execution environment
+fixed. Bitwise equality is not guaranteed. See the [runnable example](examples/sample_ensemble.py)
+and [reproducibility checklist](docs/inference.md#reproduce-a-sample).
 
-See the [inference guide](docs/inference.md) for complexes, A3Ms, sampling controls,
-diagnostics and parallel runs. [Contributor checks](CONTRIBUTING.md) run offline
-without the checkpoint.
+## Complexes and alignments
+
+Reuse the [loaded model](#python-api) to predict two copies of a protein
+(chains A and B) and one RNA (chain C) together.
+
+```python
+target = oc2.Complex([oc2.Protein("ACD", copies=2), oc2.RNA("GU")])
+complex_result = model.predict(target)
+```
+
+You can also load [examples/complex.json](examples/complex.json) with
+`oc2.Complex.from_json(path)` in Python. The CLI accepts the same file.
+
+```sh
+oc2 --ckpt oc2_params.pt --input-json examples/complex.json --out-dir outputs/complex
+```
+
+- **Ligands** use SMILES and require RDKit. Install with
+  `python -m pip install '.[ligands]'`. See [all input types](docs/inference.md#specify-one-target).
+- **Multiple sequence alignments (MSAs)** are optional. Use `--protein ACDEFGHIK`
+  or `oc2.Protein("ACDEFGHIK")` for the query alone. You can also supply
+  [per-chain or paired A3M files](docs/inference.md#supply-alignments)
+  or opt in to [local MSA search](docs/inference.md#local-msa-search).
+
+## Sequence parallelism
+
+To split **one prediction** across four GPUs, launch four processes on a
+2 × 2 grid. The `--sp-size` argument sets the grid width.
+
+```sh
+torchrun --nproc-per-node=4 -m opencomplex2 --sp-size 2 \
+    --ckpt oc2_params.pt --protein ACDEFGHIK:examples/protein.a3m \
+    --out-dir outputs/parallel
+```
+
+In a [Python script launched with torchrun](docs/inference.md#sequence-parallelism),
+pass `sp_size=2` to `oc2.load_model`. Every rank must request the same samples
+in the same order. Only rank zero receives a `Prediction`. Other ranks receive
+`None`, so guard file writes with `if result is not None:`. Keep the grid fixed
+when reproducing a sample. See also [memory controls](docs/inference.md#control-computation-and-memory).
 
 ## Citation
 If you find our open-sourced code & models helpful to your research, please also consider star🌟 and cite📑 this repo. Thank you for your support!
@@ -147,6 +200,8 @@ If you find our open-sourced code & models helpful to your research, please also
 ```
 
 ## Contact Information
-For help or issues using the repos, please submit a GitHub issue.
 
-For other communications, please contact Qiwei Ye (qwye@baai.ac.cn).
+For questions and bug reports, open a [GitHub issue](https://github.com/ocx-lab/OpenComplex2/issues).
+For other inquiries, contact Qiwei Ye at [qwye@baai.ac.cn](mailto:qwye@baai.ac.cn).
+
+[Contributing](CONTRIBUTING.md) · [Code license (Apache 2.0)](LICENSE)
