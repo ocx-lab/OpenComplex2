@@ -1,0 +1,6 @@
+include CITATION.cff
+include CONTRIBUTING.md
+include docs/inference.md
+include examples/complex.json examples/predict.py examples/protein.a3m examples/sample_ensemble.py
+include img/logo.png img/oc2_overview.png
+include tests/verify_checkpoint.py

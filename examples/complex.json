@@ -1,0 +1,4 @@
+[
+  {"type": "protein", "seq": "ACD", "copies": 2},
+  {"type": "rna", "seq": "GU"}
+]

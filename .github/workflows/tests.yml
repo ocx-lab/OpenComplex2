@@ -1,0 +1,33 @@
+name: Python checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - python: "3.10"
+            torch: "2.6.0"
+          - python: "3.11"
+            torch: "2.10.0"
+    env:
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install torch==${{ matrix.torch }} --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install '.[dev,all]'
+      - run: ruff format --check .
+      - run: ruff check .
+      - run: pyright
+      - run: python -m pytest -q

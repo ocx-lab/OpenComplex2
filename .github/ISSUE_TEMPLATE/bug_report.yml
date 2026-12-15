@@ -1,0 +1,62 @@
+name: Bug report
+description: Report an installation, inference or export problem.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Use a small synthetic input if possible.
+        Remove private sequences, paths and credentials. Do not attach checkpoints.
+  - type: input
+    id: version
+    attributes:
+      label: OpenComplex2 version
+      description: Run `oc2 --version` or provide the Git commit if installation failed.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Software and hardware
+      description: Include the OS, Python and PyTorch versions, CPU or GPU model and CUDA version if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the command or Python snippet, shareable input and any nondefault settings.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and observed behavior
+      description: What did you expect, and what happened instead? Include the relevant error or traceback.
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: For inference problems, include the original sampling settings below.
+  - type: input
+    id: sp-size
+    attributes:
+      label: Grid width (sp_size)
+      description: Give the grid width, even for a single process.
+      placeholder: "1"
+  - type: input
+    id: seed
+    attributes:
+      label: Request seed
+      placeholder: "42"
+  - type: input
+    id: sample-index
+    attributes:
+      label: Affected sample index (sample_index)
+      description: The first sample has index zero.
+      placeholder: "0"
+  - type: input
+    id: spread
+    attributes:
+      label: Spread
+      description: Give the original preset, code or sequence of values.
+      placeholder: low

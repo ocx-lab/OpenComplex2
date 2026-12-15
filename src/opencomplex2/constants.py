@@ -1,0 +1,12 @@
+"""Atom and motif dimensions for OC2 inference."""
+
+ATOM_SLOTS = (
+    "C CA CB CD CD1 CD2 CE CE1 CE2 CE3 CG CG1 CG2 CH2 CZ CZ2 CZ3 "
+    "N ND1 ND2 NE NE1 NE2 NH1 NH2 NZ O OD1 OD2 OE1 OE2 OG OG1 OH OXT SD SG "
+    "C1' C2 C2' C3' C4 C4' C5 C5' C6 C7 C8 N1 N2 N3 N4 N6 N7 N9 "
+    "O2 O2' O3' O4 O4' O5' O6 OP1 OP2 OP3 P"
+).split()
+ATOM_TO_SLOT = {a: i + 1 for i, a in enumerate(ATOM_SLOTS)}
+
+SLOT_SIZE, NUM_SLOTS, GEOM_DIM = 67, 134, 536
+DENSE_ATOMS, MAX_MSA_SEQS = 32, 512

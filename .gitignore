@@ -1,0 +1,14 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.pt
+.venv/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+outputs/
+/prediction.cif
+/msa_cache/
+/msa_db/
