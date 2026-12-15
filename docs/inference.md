@@ -1,32 +1,34 @@
 # Inference with OpenComplex2
 
-Follow the [installation instructions](../README.md#install) and place the local
-checkpoint `oc2_params.pt` in the repository root. We recommend PyTorch 2.10.
-If your environment already provides PyTorch 2.6 or newer for your device,
-you can keep that installation.
+Follow the [installation guide](../README.md#install) and place `oc2_params.pt` in the
+repository root to run the examples below. PyTorch 2.10 is recommended, though any
+existing PyTorch 2.6+ build for your hardware will work. To enable both small-molecule
+ligands (RDKit) and local MSA search (HMMER and LMDB), install with
+`python -m pip install '.[all]'`.
 
-Run the examples from the repository root. Use `oc2 --help` for CLI options
-and `oc2 --version` for the package version. To include both ligand support
-and local MSA search, install with `python -m pip install '.[all]'`.
+Run `oc2 --help` for the full list of CLI flags and `oc2 --version` to check the
+installed version.
 
-| Task | Python | Command line |
+| Task | Python API | Command line |
 | --- | --- | --- |
-| [Predict one structure](#predict-one-structure) | `model.predict(target)` | `--protein ACDEFGHIK` |
-| [Sample an ensemble](#sample-an-ensemble-and-recompute-one-member) | `model.sample(target, num_samples=3)` | Add `--num-samples 3` |
-| [Recompute a sample](#reproduce-a-sample) | `model.predict(target, sample_index=1)` | The CLI always starts at zero |
-| [Read a complex](#ordered-complexes-and-json) | `oc2.Complex.from_json(path)` | Use `--input-json FILE` |
-| [Supply an alignment](#supply-alignments) | `oc2.Protein(seq, a3m=path)` | Use `--protein SEQ:FILE` |
-| [Use four GPUs](#sequence-parallelism) | `oc2.load_model(ckpt, sp_size=2)` | Four processes, `--sp-size 2` |
+| [Single prediction](#single-prediction) | `model.predict(target)` | `oc2 --ckpt oc2_params.pt --protein ACDEFGHIK` |
+| [Ensemble sampling](#ensemble-sampling) | `model.sample(target, num_samples=3)` | `oc2 ... --num-samples 3` |
+| [Recompute one index](#reproducibility) | `model.predict(target, sample_index=1)` | Python API only *(CLI starts at 0)* |
+| [Multi-chain complex](#complexes-and-json-input) | `oc2.Complex.from_json(path)` | `oc2 ... --input-json FILE` |
+| [Custom alignment](#multiple-sequence-alignments) | `oc2.Protein(seq, a3m=path)` | `oc2 ... --protein SEQ:FILE` |
+| [Sequence parallelism (4 GPUs)](#sequence-parallelism) | `oc2.load_model(ckpt, sp_size=2)` | `torchrun --nproc-per-node=4 -m opencomplex2 --sp-size 2 ...` |
 
-See also [coordinates and diagnostics](#read-a-prediction),
-[memory settings](#control-computation-and-memory) and [local MSA search](#local-msa-search).
+See also [outputs and mmCIF conventions](#prediction-outputs-and-mmcif),
+[performance and memory controls](#performance-and-memory), and
+[local MSA search](#local-msa-search).
 
 ## Sampling and reproducibility
 
-### Predict one structure
+### Single prediction
 
-Load the model once and reuse it for sequential requests. This example reads
-the [synthetic alignment](../examples/protein.a3m) included in the repository.
+Load the checkpoint once and reuse the returned `Model` across sequential requests. The
+snippet below uses the [synthetic alignment](../examples/protein.a3m) bundled with the
+repository:
 
 ```python
 import opencomplex2 as oc2
@@ -37,15 +39,17 @@ prediction = model.predict(protein)
 print(prediction.summary())
 ```
 
-The default device is CUDA. For CPU inference, use
-`oc2.load_model("oc2_params.pt", device="cpu", compile=False)`.
-In a single process, `predict` returns a `Prediction`. For distributed runs,
-see [sequence parallelism](#sequence-parallelism).
+`load_model` targets CUDA by default; for CPU execution, pass
+`device="cpu", compile=False`. In single-process runs, `predict` always returns a
+`Prediction` object (see [sequence parallelism](#sequence-parallelism) for
+multi-process return behavior).
 
-### Sample an ensemble and recompute one member
+### Ensemble sampling
 
-Each advance of the iterator computes one structure. Using the same model and
-protein, print the sample index, spread code and Cα radius of gyration in Å.
+`model.sample` returns a lazy iterator that computes and yields one `Prediction` per
+step. Reusing `model` and `protein` from above, the loop below prints each sample's
+index, active spread code, and Cα radius of gyration (in Å), then recomputes the second
+structure (`sample_index=1`) directly:
 
 ```python
 for frame in model.sample(protein, num_samples=3, seed=7, spread="idp"):
@@ -55,219 +59,234 @@ second = model.predict(protein, seed=7, sample_index=1, spread="idp")
 print(second.summary())
 ```
 
-Index 1 selects the second structure directly. You can run this example with
-[`python examples/sample_ensemble.py`](../examples/sample_ensemble.py).
-Append `--device cpu` to run the script on a CPU. To write all three structures
-from the CLI, run
+You can run this workflow directly via
+[`python examples/sample_ensemble.py`](../examples/sample_ensemble.py) (append
+`--device cpu` for CPU execution). The equivalent CLI invocation writes all three
+structures to disk:
 
 ```sh
 oc2 --ckpt oc2_params.pt --protein ACDEFGHIK:examples/protein.a3m \
     --num-samples 3 --seed 7 --spread idp --out-dir outputs/ensemble
 ```
 
-For single-process CPU runs, append `--device cpu --no-compile` to the `oc2`
-commands. You can also use `python -m opencomplex2` in place of `oc2`.
+`python -m opencomplex2` may be used interchangeably with `oc2`. Append
+`--device cpu --no-compile` to any single-process CLI command for CPU inference.
 
-### Choose a spread and seed
+### Spread presets and seeds
 
-Both methods default to `seed=42`, `spread="low"` and `options=None`.
-`predict` defaults to `sample_index=0`. `sample` defaults to `num_samples=1` and
-always starts at index zero. Seeds range from 0 to 4,294,967,295 inclusive.
-Indices are nonnegative integers. The CLI uses the same indexing.
+Both `predict` and `sample` default to `seed=42`, `spread="low"`, and `options=None`.
+`predict` defaults to `sample_index=0`, whereas `sample` defaults to `num_samples=1`
+and always begins at index `0` (matching the CLI). Seeds must be integers in
+`[0, 4294967295]` (`2³² − 1`), and sample indices must be non-negative integers.
 
-| Preset | Spread codes |
+| Preset | Spread code(s) |
 | --- | --- |
-| `static` | 0 |
-| `low`, `low_medium`, `medium` | 30, 32, 34 respectively |
-| `medium_high`, `high`, `very_high` | 37, 41, 45 respectively |
-| `idp` | 37, 41, 45 in a cycle |
+| `static` | `0` |
+| `low`, `low_medium`, `medium` | `30`, `32`, `34` |
+| `medium_high`, `high`, `very_high` | `37`, `41`, `45` |
+| `idp` | `37, 41, 45` (cycled across sample indices) |
 
-Mix presets or codes with commas. Python also accepts integers and ordered sequences.
-With `spread="idp"`, indices 0, 1, 2 and 3 use 37, 41, 45 and 37. Pass the original
-spread and options when recomputing, even if only one structure is needed.
+You can combine presets and numeric codes as a comma-separated string (or pass an `int`
+or sequence of values in Python). Under `spread="idp"`, sample indices `0, 1, 2, 3`
+use spread codes `37, 41, 45, 37`. When recomputing a specific index, pass the original
+`spread` schedule and `options` so the index resolves to the same setting.
 
-### Reproduce a sample
+### Reproducibility
 
-The CLI starts at index zero. To recompute only the structure in
-`outputs/ensemble/sample_0001.cif` from the command above, use
-`model.predict(protein, seed=7, sample_index=1, spread="idp")`.
-You can request it in a fresh process without computing index zero.
+Because the CLI always starts at index `0`, use `model.predict` in Python when you want
+to regenerate an individual member (such as `outputs/ensemble/sample_0001.cif` from the
+ensemble command above) in a fresh process without computing earlier indices:
 
-Keep these details with each run.
+```python
+second = model.predict(protein, seed=7, sample_index=1, spread="idp")
+```
 
-- **Inputs and weights.** Save the ordered chains, copies, symmetry, exact A3M
-  files and checkpoint checksum. Preserve any alignments generated by local search.
-- **Sampling.** Record the request seed, zero-based index, original `spread`
-  argument and any `InferenceOptions`. The summary reports the active spread
-  code for one sample. For instance, the second sample reports `41` for `"idp"`.
-- **Environment.** Keep the OC2, PyTorch and NumPy versions, hardware, compilation
-  setting and `sp_size` fixed. Changing PyTorch versions can change coordinates
-  and diagnostics even on the same CPU. Bitwise equality is not guaranteed.
+Index `0` initializes its random stream from `seed` while accounting for CPU parameter
+initialization draws; every subsequent index derives an independent stream from NumPy's
+`SeedSequence([seed, sample_index])`. As a result, changing `num_samples`, breaking out
+of a `sample` loop early, or drawing random numbers between calls never shifts other
+samples. Note that a `Model` instance must be called sequentially; concurrent calls
+across threads are not supported.
 
-Index zero uses the request seed and accounts for CPU parameter initialization.
-For each later index, OC2 derives an independent stream from NumPy's
-`SeedSequence([seed, sample_index])`. Changing the sample count, stopping early
-or consuming random numbers between calls does not shift the remaining samples.
-Use the model sequentially. Overlapping calls from different threads are unsupported.
+Record the following metadata alongside saved structures to keep runs reproducible:
 
-## Read a prediction
+- **Inputs and weights:** Ordered chains, copy counts, global symmetry (`sym`), exact
+  A3M files (including any alignments produced by local search), and the checkpoint
+  SHA-256 digest.
+- **Sampling settings:** Request `seed`, zero-based `sample_index`, the original
+  `spread` argument (note that `summary()` logs only the resolved integer code for that
+  sample, such as `41` at index `1` of `"idp"`), and any `InferenceOptions`.
+- **Execution environment:** OC2, PyTorch, and NumPy versions, hardware model,
+  `compile` flag, and `sp_size`. Upgrading PyTorch can alter coordinates and
+  diagnostics even on the same CPU; bitwise equality across environments is not
+  guaranteed.
 
-### Coordinates and mmCIF
+## Prediction outputs and mmCIF
+
+### Coordinates and mmCIF export
 
 ```python
 print(prediction.atoms[0], prediction.coordinates[0])
 path = prediction.save_mmcif("prediction.cif")
 ```
 
-Use `prediction.coordinates` for the original, unrounded positions in Å. This
-read-only float32 array has shape `[atom, xyz]`. Row `i` corresponds to
-`prediction.atoms[i]` and the same row of the mmCIF `_atom_site` table. Residue
-numbers start at one in each chain.
+`prediction.coordinates` exposes the unrounded atomic positions in Å as a read-only
+`float32` array of shape `[n_atoms, 3]`, where row `i` corresponds to
+`prediction.atoms[i]` and the matching `_atom_site` record.
 
-Read `prediction.mmcif` to render the text in memory. `save_mmcif` streams
-the same rows to a file. The parent directory must exist. The method returns
-the file path and raises `FileExistsError` if the file already exists, unless
-you pass `overwrite=True`.
+Use `prediction.mmcif` to obtain the formatted mmCIF string in memory, or
+`prediction.save_mmcif(path)` to stream it to disk (the parent directory must already
+exist). `save_mmcif` returns the written `Path` and raises `FileExistsError` if the
+file exists unless `overwrite=True` is specified. By contrast, the CLI writes
+`<out_dir>/<prefix>_0000.cif`, `<prefix>_0001.cif`, and so on (defaulting to
+`outputs/sample_0000.cif`), overwrites existing files, and requires `--prefix` to be a
+plain filename stem without path separators.
 
-The CLI writes a separate mmCIF file for each sample and replaces files with
-the same names. The first two default paths are `outputs/sample_0000.cif` and
-`outputs/sample_0001.cif`. Use `--out-dir` for the directory and `--prefix`
-for the filename prefix. The prefix cannot contain path separators.
+Exported mmCIF files follow these conventions:
 
-Coordinates in the file have three decimal places. The value of
-`_atom_site.B_iso_or_equiv` is always 1.00 and conveys no confidence score.
-Each chain has its own `_struct_asym.id`. Copies of the same molecule share an
-`_entity.id`. Modified amino acids retain their sequence positions, even in
-`HETATM` rows. For each cyclic protein, `_struct_conn` records the bond between
-the first residue's N and the last residue's C.
-
-Ligands use the component name `UNL` with no polymer sequence position.
-Keep the original SMILES for ligand chemistry. The file provides coordinates
-and omits the internal ligand bond graph. Archival deposition requires
-additional metadata.
+- **Coordinates and B-factors:** Atomic coordinates are rounded to three decimal
+  places. `_atom_site.B_iso_or_equiv` is set uniformly to `1.00` and carries no
+  confidence information.
+- **Chains and entities:** Residue numbering restarts at `1` within each chain. Every
+  chain receives a distinct `_struct_asym.id` (`A`–`Z`, then `AA`, `AB`, …), while
+  identical molecular copies share an `_entity.id`. Variable-width atom and residue
+  identifiers remove fixed PDB column limits.
+- **Modified and cyclic polymers:** Modified amino acids preserve their polymer
+  sequence positions even on `HETATM` rows. Head-to-tail cyclic proteins record the
+  terminal peptide bond (first residue `N` to last residue `C`) in `_struct_conn`.
+- **Small-molecule ligands:** Ligands use component ID `UNL` without polymer sequence
+  positions and omit an internal bond graph; retain the input SMILES for chemical
+  connectivity and stereochemistry. Additional metadata is required for archival PDB
+  deposition.
 
 ### Reconstruction diagnostics
 
-Read each diagnostic from `prediction.metrics`. The `prediction.summary()`
-method returns a new JSON-compatible dictionary containing
-`request_seed`, `sample_index`, `sp_size`, `spread`, `n_tokens` and four
-diagnostics. Save the original input, A3Ms, weights and run settings separately.
+Diagnostics are available as attributes on `prediction.metrics` and included in the
+JSON-serializable dictionary returned by `prediction.summary()` alongside
+`request_seed`, `sample_index`, `sp_size`, `spread`, and `n_tokens`.
 
-| Diagnostic | Meaning |
+| Diagnostic | Description |
 | --- | --- |
-| `solve_loss` | Reconstruction loss for the selected solver start. |
-| `valid_bonds_ratio` | Fraction of counted bonds between 1 and 2 Å inclusive, or 0.0 if none were counted. |
-| `symmetry` | Point group family selected by reconstruction. |
-| `ca_rg` | Cα radius of gyration in Å for a single chain with applicable Cα atoms and `sym=1`. Otherwise `None`. |
+| `solve_loss` | Reconstruction objective value for the selected solver initialization. |
+| `valid_bonds_ratio` | Fraction of evaluated covalent bonds with lengths in `[1.0, 2.0]` Å (`0.0` if no bonds apply). |
+| `symmetry` | Point-group family selected during coordinate reconstruction. |
+| `ca_rg` | Cα radius of gyration (Å) for single-chain targets with Cα atoms at `sym=1`; `None` otherwise. |
 
-An error stops the iterator. Results already returned remain usable. After
-addressing the cause, request the failed index directly using its original settings.
+If an exception aborts a `model.sample` loop, previously yielded `Prediction` objects
+remain valid. Once the underlying issue is resolved, you can request the failed
+`sample_index` directly with `model.predict` using the original settings.
 
-## Specify one target
+## Targets and complexes
 
-Pass one chain or an ordered `Complex`. To predict unrelated targets, loop over
-them outside the model. A string like `"ACGT"` needs an explicit chain type.
+Pass either a single chain object or an ordered `oc2.Complex`. To predict multiple
+unrelated targets, iterate over them in an outer loop. Raw sequence strings are not
+accepted directly because sequences such as `"ACGT"` are ambiguous across chain types.
 
-| Python | CLI | Sequence or structure |
+| Python API | CLI flag | Description |
 | --- | --- | --- |
-| `Protein("ACD", a3m="a.a3m")` | `--protein ACD:a.a3m` | Protein with an optional unpaired alignment |
-| `Protein("AGC", cyclic=True)` | `--cyclic-protein AGC` | Head-to-tail cyclic protein, at least three residues |
-| `RNA("ACGU")` | `--rna ACGU` | RNA with an optional unpaired alignment |
+| `Protein("ACD", a3m="a.a3m")` | `--protein ACD:a.a3m` | Linear protein with optional unpaired A3M |
+| `Protein("AGC", cyclic=True)` | `--cyclic-protein AGC` | Head-to-tail cyclic protein (minimum 3 residues) |
+| `RNA("ACGU", a3m="r.a3m")` | `--rna ACGU:r.a3m` | RNA with optional unpaired A3M |
 | `DNA("ACGT")` | `--dna ACGT` | DNA |
-| `Ligand(smiles="CCO")` | `--smiles CCO` | Ligand, requires RDKit |
+| `Ligand(smiles="CCO")` | `--smiles CCO` | Small-molecule ligand from SMILES (requires RDKit) |
 
-Protein sequences accept the 20 standard letters and the bracketed codes
-`[NLE]`, `[MSE]`, `[CSO]`, `[HYP]`, `[SEP]`, `[TPO]`, `[PTR]`, `[ALY]`, `[MLZ]`,
-`[MLY]`, `[M3L]` and `[PCA]`. For example, `A[MSE]G` has three residues.
-Quote bracketed sequences and SMILES in shell commands.
+Protein sequences accept the 20 standard one-letter amino acid codes plus 12 bracketed
+CCD codes for modified residues (for example, `A[MSE]G` encodes a three-residue chain;
+remember to quote bracketed sequences and SMILES in shell commands):
 
-### Ordered complexes and JSON
+| Canonical A3M letter | Supported modified residue codes |
+| --- | --- |
+| `K` | `[ALY]`, `[MLZ]`, `[MLY]`, `[M3L]` |
+| `L`, `M`, `C`, `P`, `Q` | `[NLE]` → `L`, `[MSE]` → `M`, `[CSO]` → `C`, `[HYP]` → `P`, `[PCA]` → `Q` |
+| `S`, `T`, `Y` | `[SEP]` → `S`, `[TPO]` → `T`, `[PTR]` → `Y` |
+
+### Complexes and JSON input
+
+Multi-chain complexes preserve chain order in Python and JSON:
 
 ```python
 import opencomplex2 as oc2
 
 target = oc2.Complex([oc2.Protein("ACD", copies=2), oc2.RNA("GU")])
-```
-
-Python and the CLI can read the same assembly from
-[examples/complex.json](../examples/complex.json).
-
-```python
-target = oc2.Complex.from_json("examples/complex.json")
+target_from_file = oc2.Complex.from_json("examples/complex.json")
 ```
 
 ```sh
 oc2 --ckpt oc2_params.pt --input-json examples/complex.json --out-dir outputs/complex
 ```
 
-The file `outputs/complex/sample_0000.cif` has protein chains A and B and RNA
-chain C. This example uses only the query sequences. To include a paired alignment, pass
-`paired_a3m="paired.a3m"` to `Complex` or `Complex.from_json`, or append
-`--paired-a3m paired.a3m` to the command. With the default symmetry, the first
-sequence in this file must be `ACDGU`.
+For [examples/complex.json](../examples/complex.json), `outputs/complex/sample_0000.cif`
+contains protein chains `A` and `B` followed by RNA chain `C` using query-only
+alignments. To attach a cross-chain alignment, pass `paired_a3m="paired.a3m"` to
+`Complex` / `Complex.from_json` or `--paired-a3m paired.a3m` on the CLI (at default
+`sym=1`, the paired query row for this complex is `ACDGU`).
 
-Supply a JSON array of objects. Each object needs a `type` (`protein`,
-`cyclic_protein`, `rna`, `dna` or `smiles`) and a `seq` (sequence or SMILES).
-The optional fields are `copies` (default 1), `cyclic` (default false, protein
-only) and `a3m` (protein and RNA). Relative A3M paths use the working directory.
+A JSON input file contains an array of chain objects, each specifying `type`
+(`"protein"`, `"cyclic_protein"`, `"rna"`, `"dna"`, or `"smiles"`) and `seq` (polymer
+sequence or SMILES), plus optional `copies` (default `1`), `cyclic` (default `false`,
+proteins only), and `a3m` (proteins and RNA, resolved relative to the current working
+directory).
 
-The CLI keeps JSON order first. It then appends repeated flags in the order
-shown in the table, preserving order within each type. Copies expand at the
-original position. Global `sym` (CLI `--sym`, default 1, range 1–60) repeats
-the expanded assembly. Chains receive identifiers in output order, starting
-with A through Z, then AA, AB and so on. The mmCIF writer supports variable-width
-residue and atom numbers. Available memory still limits the size of a prediction.
+When `--input-json` is combined with repeatable CLI flags, JSON entries come first,
+followed by CLI chains grouped in the table order above (`--protein`,
+`--cyclic-protein`, `--rna`, `--dna`, `--smiles`) while preserving order within each
+flag. Per-chain `copies` expand in place before global symmetry `sym` (`--sym`, default
+`1`, range `1–60`) replicates the full assembly.
 
-## Supply alignments
+## Multiple sequence alignments
 
-By default, each missing alignment contributes only its query row.
-To fill in missing files, opt in to [local MSA search](#local-msa-search).
-Each supplied file must be readable and contain a matching query.
-Use uppercase query letters, uppercase aligned residues, dashes for gaps and
-lowercase letters for insertions. Each row must have the same alignment width.
-Each modified residue contributes one query letter. Use L for NLE, M for MSE,
-C for CSO, P for HYP, S for SEP, T for TPO, Y for PTR, Q for PCA and K for
-ALY, MLZ, MLY and M3L.
+Alignments are optional: any chain or complex without an A3M file defaults to a
+single-row query alignment unless you opt in to [local MSA search](#local-msa-search).
 
-* **Unpaired A3M** goes on the protein or RNA chain. At `sym=1`, identical
-  polymer chains with the same type and cyclization share an entity. Conflicting
-  files for one entity are rejected.
-* **Paired A3M** goes on the complex. Concatenate the protein and RNA entity
-  queries in order, omitting DNA and ligands. With `sym>1`, each input chain
-  after `copies` expansion contributes separately, before global repetition.
-  The JSON example above would use `ACDACDGU` at `sym=2`.
+Supplied A3M files must begin with a query sequence matching the target:
 
-The iterator fixes paths at the time of the call. Its first iteration reads the
-alignments. Each sample rebuilds features and samples up to 512 rows per channel,
-including the query. Start a new request to see changes to a file.
+- Use uppercase letters for the query and aligned residues, `-` for gaps, and lowercase
+  letters for insertions relative to the query; every row must have the same aligned
+  width once lowercase insertions are excluded.
+- Each modified protein residue occupies one column using its canonical one-letter code
+  from the table in [Targets and complexes](#targets-and-complexes).
 
-## Control computation and memory
+OC2 distinguishes two alignment tracks:
 
-Pass an `oc2.InferenceOptions(...)` instance as `options`. The CLI uses the
-corresponding hyphenated names, for example `--chunk-size 256 --online-qkv`.
+- **Unpaired A3M (per protein or RNA chain):** At `sym=1`, identical chains of the same
+  polymer type and cyclization share an entity and must not specify conflicting A3M
+  files.
+- **Paired A3M (on `Complex`):** Concatenates the protein and RNA entity queries in
+  order, omitting DNA and ligands. When `sym > 1`, each chain after `copies` expansion
+  contributes a separate block prior to global `sym` replication (for instance, the
+  JSON complex above expects `ACDACDGU` at `sym=2`).
 
-| Keyword | Default | Effect |
+Alignment paths are captured when `predict` or `sample` is invoked and read on the
+first iteration; each sample then subsamples up to 512 rows per track (always retaining
+the query).
+
+## Performance and memory
+
+Pass an `oc2.InferenceOptions(...)` instance via `options=` in Python, or use the
+matching hyphenated flags on the CLI (for example, `--chunk-size 256 --online-qkv`):
+
+| Option | Default | Effect |
 | --- | --- | --- |
-| `step_stride` | 500 | Advance across the 10,000-step schedule with this stride. |
-| `self_cond_iters` | 5 | Set the number of self-conditioning passes at each level. |
-| `compress_target` | `None` | Request a token budget. Eligible protein runs can group up to two residues per motif. The budget may be unattainable. |
-| `chunk_size` | `None` | Use dense attention through 512 tokens and tiles of 256 above that threshold. |
-| `online_qkv` | `False` | Recompute projections by tile to reduce memory. Requires an explicit positive chunk size. |
+| `step_stride` | `500` | Step stride across the 10,000-step diffusion schedule (positive integer). |
+| `self_cond_iters` | `5` | Number of self-conditioning passes at each noise level (positive integer). |
+| `compress_target` | `None` | Target token budget; compresses contiguous standard protein segments (up to two residues per token) toward this budget when attainable. |
+| `chunk_size` | `None` | Pivotal-attention tile width in tokens. When `None`, uses dense attention up to 512 tokens and 256-token tiles above 512. |
+| `online_qkv` | `False` | Recompute QKV projections per tile to reduce peak memory (requires an explicit positive `chunk_size`). |
 
-All integer controls above must be positive when supplied. Changing stride,
-self-conditioning or compression can change the prediction.
+Changing `step_stride`, `self_cond_iters`, or `compress_target` alters the denoising
+trajectory and resulting structures.
 
-`oc2.load_model(ckpt, device="cuda", compile=True, sp_size=1)` reads the local
-checkpoint once. An omitted checkpoint path selects `oc2_params.pt` beside the
-installed Python entry module. Specify the path explicitly to use a file in the
-working directory. PyTorch compilation may require a local C++ compiler and
-OpenMP. If those tools are unavailable, pass `compile=False` or `--no-compile`
-to run attention eagerly.
+`oc2.load_model(ckpt, device="cuda", compile=True, sp_size=1)` loads weights once into
+memory. When `ckpt` is omitted, OC2 looks for `oc2_params.pt` inside the installed
+`opencomplex2` package directory; pass an explicit path to load a checkpoint from your
+working directory. With `compile=True`, PyTorch compiles pivotal attention on first
+use, which requires a local C++ compiler and OpenMP toolchain; if unavailable, pass
+`compile=False` (or `--no-compile`) to run eagerly.
 
 ### Sequence parallelism
 
-A grid of width S runs one prediction across S² processes. For example, from the
-checkout with four CUDA devices allocated, run
+A sequence-parallel grid of width `S` distributes a single prediction across `S²`
+processes. With four visible GPUs, run:
 
 ```sh
 torchrun --nproc-per-node=4 -m opencomplex2 --sp-size 2 \
@@ -275,15 +294,15 @@ torchrun --nproc-per-node=4 -m opencomplex2 --sp-size 2 \
     --out-dir outputs/parallel
 ```
 
-The four ranks cooperate on each sample. Adding `--num-samples 3` produces
-three files in total. In multi-process CUDA runs, `LOCAL_RANK` takes precedence
-over a device index and sets the process's current CUDA device. Changing the
-grid changes how noise is generated and can change the ensemble.
+All four ranks collaborate on each structure, so adding `--num-samples 3` writes three
+mmCIF files in total. Under multi-process CUDA execution, `LOCAL_RANK` selects each
+process's active GPU and overrides any device index in `--device`. Because grid width
+changes how noise tensors are partitioned across ranks, keep `sp_size` fixed when
+reproducing an ensemble.
 
-For the Python API, save this script as `parallel_predict.py` and run
-`torchrun --nproc-per-node=4 parallel_predict.py` from the repository root.
-It writes `parallel_0000.cif` through `parallel_0002.cif` and stops if an
-output file already exists.
+To use sequence parallelism from Python, save the script below as `parallel_predict.py`
+and launch it from the repository root with
+`torchrun --nproc-per-node=4 parallel_predict.py`:
 
 ```python
 import opencomplex2 as oc2
@@ -300,31 +319,30 @@ finally:
         dist.destroy_process_group()
 ```
 
-Every rank must supply identical inputs, seed and options, advance the iterator
-together and stop at the same step. Keep the loop on every rank and restrict
-only output handling to rank zero. Other ranks receive `None` from `predict`
-and at each step of `sample`. The script cleans up the process group it starts.
-If your application already owns a group, let it manage that group's lifetime.
-The CLI handles cleanup automatically.
+Every rank must pass identical inputs, seeds, and options, step through the iterator in
+lockstep, and terminate together. Only rank `0` receives `Prediction` objects
+(`parallel_0000.cif` through `parallel_0002.cif`); all other ranks receive `None`. If
+your application initializes `torch.distributed` externally, let the caller manage the
+process group's lifecycle (the `oc2` CLI handles teardown automatically).
 
 ## Local MSA search
 
-Use `completed = oc2.MSASearch(...).complete(target)` before prediction. This
-returns a new target with resolved paths. Ordinary `predict` and `sample` calls
-never launch a search. An explicit A3M path takes priority, even if it is
-invalid. Missing or malformed supplied files and invalid cache entries raise
-errors before any search. Only missing protein and RNA files are resolved.
+`predict` and `sample` never launch database searches implicitly. To populate missing
+protein and RNA alignments from local caches or sequence databases before inference,
+call `oc2.MSASearch(...).complete(target)`, which returns a new target with resolved
+A3M paths:
 
-| Mode | Python constructor arguments | CLI flags |
+| Mode | `MSASearch(...)` arguments | CLI flags |
 | --- | --- | --- |
-| Read existing cache only | `cache_dir="msa_cache"` | `--msa-cache-dir msa_cache` |
+| Offline cache lookup only | `cache_dir="msa_cache"` | `--msa-cache-dir msa_cache` |
 | Search on cache miss | `msa_path="msa_db"` | `--msa-enabled --msa-path msa_db` |
-| Search with a separate cache | `msa_path="msa_db", cache_dir="msa_cache"` | `--msa-enabled --msa-path msa_db --msa-cache-dir msa_cache` |
+| Search with separate cache | `msa_path="msa_db", cache_dir="msa_cache"` | `--msa-enabled --msa-path msa_db --msa-cache-dir msa_cache` |
 
-Install the search tools with `python -m pip install '.[msa]'` or put HMMER
-executables on `PATH`. Supply your own `msa_db/uniref90_hits.fasta` for this
-example. The first command searches on a cache miss. The second reuses the
-cached A3M without HMMER or a database.
+Install the optional search dependencies via `python -m pip install '.[msa]'` (or place
+HMMER binaries on `PATH`) and prepare a database directory such as
+`msa_db/uniref90_hits.fasta`. In the CLI example below, the first command runs HMMER on
+a cache miss, and the second replays the cached alignment offline without HMMER or the
+FASTA database:
 
 ```sh
 oc2 --ckpt oc2_params.pt --protein ACDEFGHIK --msa-enabled --msa-path msa_db \
@@ -333,7 +351,8 @@ oc2 --ckpt oc2_params.pt --protein ACDEFGHIK \
     --msa-cache-dir msa_cache --out-dir outputs/offline
 ```
 
-In Python, complete the target once and pass it to the loaded model.
+In Python, resolve the target once and pass the completed object to `model.predict` or
+`model.sample`:
 
 ```python
 search = oc2.MSASearch(msa_path="msa_db", cache_dir="msa_cache")
@@ -342,63 +361,68 @@ print(completed.a3m)
 prediction = model.predict(completed)
 ```
 
+Explicit `a3m` paths supplied on a chain or complex always take precedence over search.
+Missing or malformed explicit A3Ms, as well as corrupted cache files, raise errors
+before any search is launched.
+
 ### Cache and database layout
 
-The default search cache is `<msa_path>/a3m`. OC2 stores each alignment in
-the `protein` or `rna` subdirectory as `<digest>.a3m`. It computes the SHA-256
-hex digest of the uppercase ASCII query after mapping modifications to letters.
-Cache-only misses raise `FileNotFoundError`. Passing `--msa-path` alone leaves
-search disabled.
+By default, alignments are cached under `<msa_path>/a3m` inside `protein/<digest>.a3m`
+or `rna/<digest>.a3m`, where `<digest>` is the SHA-256 hex digest of the canonical
+uppercase ASCII query (after mapping modified residues to their parent letters).
+Cache-only misses raise `FileNotFoundError`, and passing `--msa-path` without
+`--msa-enabled` leaves search disabled.
 
-OC2 uses the first matching executable on `PATH`, including custom scripts,
-before checking the active Python installation. Supply at least one FASTA
-file per missing chain type in `msa_path`. Use the filenames below or create
-links with these names. OC2 combines results in the order listed.
+OC2 resolves search executables from `PATH` first (allowing wrapper scripts) before
+falling back to the active Python environment. Provide at least one expected FASTA file
+in `msa_path` (or symlink existing databases to these names) for each polymer type
+being searched; hits are merged in the listed order and capped at 9,999 sequences per
+database:
 
-| Type | Tool | FASTA filenames |
+| Chain type | HMMER tool | Expected FASTA filenames in `msa_path` |
 | --- | --- | --- |
 | Protein | `jackhmmer` | `sbfd_hits.fasta`, `uniref90_hits.fasta`, `mgnify_hits.fasta` |
 | RNA | `nhmmer` | `rf95.fasta`, `rc95.fasta` |
 
-Up to 9,999 hits per database are retained in the cache. For local RNA hits
-that cover only part of the query, OC2 estimates the offset by counting
-matches across the aligned rows. Ties use the earliest offset. Supply an
-explicit A3M when you need a specific placement in a repetitive region.
+For local `nhmmer` hits covering only a subsegment of an RNA query, OC2 places the hit
+at the offset that maximizes sequence matches across aligned rows (breaking ties toward
+the earliest, 5' offset); supply an explicit A3M if you need exact placement within
+repetitive regions.
 
-A successful search with no hits warns and caches the query alone. Tool failures
-and malformed alignments raise errors. Use a fresh cache directory after changing
-database contents, taxonomy or search software. For parallel jobs, share the
-same paths and a filesystem supporting file locks across ranks. The CLI resolves
-alignments before starting the process group.
+A clean search that finds zero hits emits a warning and caches the single query row,
+whereas tool failures or malformed alignments raise errors. Start with a fresh cache
+directory whenever you update sequence databases, taxonomy tables, or HMMER versions.
+For multi-rank jobs, point all ranks at a shared filesystem that supports file locking
+(the CLI completes all MSA searches before initializing `torch.distributed`).
 
 ### Optional species pairing
 
-Automatic pairing is off by default. You can supply a paired A3M or leave
-the paired channel query-only. Neither option requires taxonomy tables.
+Automatic cross-chain pairing is disabled by default; both query-only paired tracks and
+user-supplied `paired_a3m` files work without taxonomy tables.
 
-Set `pair=True` on `MSASearch` or add `--msa-pair` to match hits from the same
-species across two or more protein or RNA entities. If no paired A3M is
-supplied, OC2 checks the paired cache before building a new alignment.
-The cache key includes the ordered entity types, queries and unpaired A3M
-contents. Use the same pairing option in cache-only mode to reuse
-`<cache_dir>/paired/<digest>.a3m` without taxonomy tables.
+Pass `pair=True` to `MSASearch` (or `--msa-pair` on the CLI) to pair homologs from
+matching species across two or more distinct protein or RNA entities. When no explicit
+`paired_a3m` is provided, OC2 checks `<cache_dir>/paired/<digest>.a3m` first (keyed by
+the ordered entity types, queries, and unpaired A3M contents). In cache-only mode, pass
+the same pairing flag to reuse cached paired A3Ms offline without taxonomy tables.
 
-[NCBI Taxonomy](https://www.ncbi.nlm.nih.gov/datasets/taxonomy/) provides
-public taxon IDs and lineage data. Building a new paired A3M also requires a
-mapping from sequence identifiers in your search database to taxon IDs.
-For this step, place both lookup tables below in `msa_path` and install
-`lmdb` with the `msa` extra. OC2 does not download taxonomy data or
-convert [NCBI data packages](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/reference-docs/data-packages/taxonomy/)
-into these tables automatically.
+While [NCBI Taxonomy](https://www.ncbi.nlm.nih.gov/datasets/taxonomy/) defines public
+taxon IDs and lineage hierarchies, constructing a *new* paired A3M locally also
+requires mapping sequence headers in your FASTA databases to taxon IDs. Place both
+lookup files below inside `msa_path` and ensure `lmdb` is installed
+(`python -m pip install '.[msa]'`); OC2 neither downloads taxonomy data nor converts
+[NCBI data packages](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/reference-docs/data-packages/taxonomy/)
+into these formats automatically:
 
-* `taxonomy.mdb` is a single-file LMDB mapping hit identifiers to comma-separated
-  ASCII taxonomy IDs. The lookup ignores alignment coordinates after a slash and
-  maps the UniRef90 prefix to UniRef100.
-* `taxonomy_all.npz` contains the integer array `results` indexed by taxonomy ID,
-  with species IDs in zero-based column 7. Zero denotes an unknown species.
+- **`taxonomy.mdb`:** Single-file LMDB mapping sequence hit identifiers (stripping
+  trailing `/start-end` alignment ranges and normalizing `UniRef90_` prefixes to
+  `UniRef100_`) to comma-separated ASCII taxon IDs.
+- **`taxonomy_all.npz`:** NumPy archive containing an integer array `results` indexed
+  by taxon ID, where zero-based column `7` stores the species-level taxon ID (`0`
+  denotes unknown species).
 
-Use matching versions of the two files. Missing keys and unknown species
-are skipped. Malformed IDs or IDs outside the table stop pairing before a
-paired cache file is written. The best matching hit per entity and species
-is retained. A paired row needs hits from at least two entities. Gaps fill
-missing partners.
+Keep both files synchronized from the same taxonomy snapshot. Hits absent from the
+mapping or resolved to species `0` are skipped, whereas malformed IDs or out-of-range
+indices abort pairing before any cache entry is written. For each species, OC2 retains
+the top hit per entity, keeps rows spanning at least two entities, and pads missing
+partners with gaps.
