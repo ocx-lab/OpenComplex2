@@ -373,19 +373,23 @@ alignments before starting the process group.
 
 ### Optional species pairing
 
-By default, supply `paired_a3m` yourself or leave the paired channel query-only.
-Neither option needs taxonomy data. For automatic pairing, you must provide
-your own compatible taxonomy files. OC2 does not distribute or download them.
-The `msa` extra installs software only.
+Automatic pairing is off by default. You can supply a paired A3M or leave
+the paired channel query-only. Neither option requires taxonomy tables.
 
-Set `pair=True` on `MSASearch` or add `--msa-pair` to resolve a missing paired file
-for two or more protein or RNA entities. A supplied paired file always wins.
-The paired cache key includes the ordered entity types, queries and unpaired
-A3M contents. Reuse the same option in cache-only mode to read
-`<cache_dir>/paired/<digest>.a3m`.
+Set `pair=True` on `MSASearch` or add `--msa-pair` to match hits from the same
+species across two or more protein or RNA entities. If no paired A3M is
+supplied, OC2 checks the paired cache before building a new alignment.
+The cache key includes the ordered entity types, queries and unpaired A3M
+contents. Use the same pairing option in cache-only mode to reuse
+`<cache_dir>/paired/<digest>.a3m` without taxonomy tables.
 
-Building a paired file requires `lmdb` (included in the `msa` extra) and both
-of these files in `msa_path`.
+[NCBI Taxonomy](https://www.ncbi.nlm.nih.gov/datasets/taxonomy/) provides
+public taxon IDs and lineage data. Building a new paired A3M also requires a
+mapping from sequence identifiers in your search database to taxon IDs.
+For this step, place both lookup tables below in `msa_path` and install
+`lmdb` with the `msa` extra. OC2 does not download taxonomy data or
+convert [NCBI data packages](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/reference-docs/data-packages/taxonomy/)
+into these tables automatically.
 
 * `taxonomy.mdb` is a single-file LMDB mapping hit identifiers to comma-separated
   ASCII taxonomy IDs. The lookup ignores alignment coordinates after a slash and

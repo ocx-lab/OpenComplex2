@@ -167,6 +167,9 @@ oc2 --ckpt oc2_params.pt --input-json examples/complex.json --out-dir outputs/co
   or `oc2.Protein("ACDEFGHIK")` for the query alone. You can also supply
   [per-chain or paired A3M files](docs/inference.md#supply-alignments)
   or opt in to [local MSA search](docs/inference.md#local-msa-search).
+- **[Species pairing](docs/inference.md#optional-species-pairing)** can use public
+  lineage data from [NCBI Taxonomy](https://www.ncbi.nlm.nih.gov/datasets/taxonomy/).
+  OC2 needs local taxonomy tables only when building a new paired A3M.
 
 ## Sequence parallelism
 
