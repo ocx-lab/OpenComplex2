@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from opencomplex2 import hmmer
+from opencomplex2 import _hmmer
 
 
 def test_protein_fragments_are_joined_before_sampling(tmp_path):
@@ -19,9 +19,9 @@ def test_protein_fragments_are_joined_before_sampling(tmp_path):
         "query DE\nfirst D-\nsecond -E\nthird DE\n#=GC RF xx\n//\n"
     )
     expected = [("first", "AtCD-"), ("second", "A--E"), ("third", "ACDE")]
-    assert hmmer._parse_stockholm(path, "ACDE", random.Random(3), 9, is_rna=False) == expected
+    assert _hmmer._parse_stockholm(path, "ACDE", random.Random(3), 9, is_rna=False) == expected
     selected = sorted(random.Random(3).sample(range(3), 2))
-    assert hmmer._parse_stockholm(path, "ACDE", random.Random(3), 2, is_rna=False) == [
+    assert _hmmer._parse_stockholm(path, "ACDE", random.Random(3), 2, is_rna=False) == [
         expected[i] for i in selected
     ]
 
@@ -33,7 +33,7 @@ def test_rna_uses_all_reference_fragments_and_pads_local_hits(tmp_path):
         "first ACa\nsecond AC.\n#=GC RF xx.\n\n"
         "first GU\nsecond G-\n#=GC RF xx\n//\n"
     )
-    assert hmmer._parse_stockholm(path, "UACGUA", random.Random(0), 10, is_rna=True) == [
+    assert _hmmer._parse_stockholm(path, "UACGUA", random.Random(0), 10, is_rna=True) == [
         ("first", "-ACaGU-"),
         ("second", "-ACG--"),
     ]
@@ -42,7 +42,7 @@ def test_rna_uses_all_reference_fragments_and_pads_local_hits(tmp_path):
 def test_jackhmmer_renumbers_all_rows_for_duplicate_target_ids(tmp_path):
     path = tmp_path / "hits.sto"
     path.write_text("# STOCKHOLM 1.0\n0|query A-C\n1|hit/1-2 A-C\n2|hit/1-2 A*C\n#=GC RF x.x\n//\n")
-    assert hmmer._parse_stockholm(path, "AC", random.Random(3), 10, is_rna=False) == [
+    assert _hmmer._parse_stockholm(path, "AC", random.Random(3), 10, is_rna=False) == [
         ("1|hit/1-2", "AC"),
         ("2|hit/1-2", "AC"),
     ]
@@ -55,7 +55,7 @@ def test_jackhmmer_renumbers_all_rows_for_duplicate_target_ids(tmp_path):
 def test_valid_no_hit_results(tmp_path, rna, text):
     path = tmp_path / "hits.sto"
     path.write_text(text)
-    assert hmmer._parse_stockholm(path, "AC", random.Random(0), 1, is_rna=rna) == []
+    assert _hmmer._parse_stockholm(path, "AC", random.Random(0), 1, is_rna=rna) == []
 
 
 @pytest.mark.parametrize(
@@ -79,7 +79,7 @@ def test_invalid_output_cannot_be_cached_as_zero_hits(tmp_path, rna, text, messa
     path = tmp_path / "hits.sto"
     path.write_text(text)
     with pytest.raises(ValueError, match=message):
-        hmmer._parse_stockholm(path, "AC", random.Random(1), 1, is_rna=rna)
+        _hmmer._parse_stockholm(path, "AC", random.Random(1), 1, is_rna=rna)
 
 
 @pytest.mark.parametrize(
@@ -97,10 +97,10 @@ def test_failed_search_and_missing_output_are_errors(monkeypatch, status, stdout
         assert Path(command[-2]).read_text() == ">query\nAC\n"
         return subprocess.CompletedProcess(command, status, stdout, stderr)
 
-    monkeypatch.setattr(hmmer, "_resolve_hmmer_binary", lambda name: name)
+    monkeypatch.setattr(_hmmer, "_resolve_hmmer_binary", lambda name: name)
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(RuntimeError, match=message):
-        hmmer._run_hmmer_search("AC", "rf95", Path("-db.fasta"), is_rna=True, cpus=1, max_hits=1)
+        _hmmer._run_hmmer_search("AC", "rf95", Path("-db.fasta"), is_rna=True, cpus=1, max_hits=1)
 
 
 def test_path_override_takes_precedence_over_installed_program(tmp_path, monkeypatch):
@@ -112,19 +112,23 @@ def test_path_override_takes_precedence_over_installed_program(tmp_path, monkeyp
     installed.write_text("#!/bin/sh\necho installed\n")
     installed.chmod(0o755)
     monkeypatch.setattr(sys, "executable", str(installed.parent / "python"))
-    monkeypatch.setitem(sys.modules, "hmmer", SimpleNamespace(jackhmmer=installed, path=str))
+    bundled = tmp_path / "bundled"
+    monkeypatch.setitem(sys.modules, "hmmer", SimpleNamespace(jackhmmer=bundled, path=str))
 
     monkeypatch.setenv("PATH", str(tmp_path))
-    program = hmmer._resolve_hmmer_binary("jackhmmer")
+    program = _hmmer._resolve_hmmer_binary("jackhmmer")
     assert subprocess.check_output([program], text=True).strip() == "custom"
 
     wrapper.unlink()
-    program = hmmer._resolve_hmmer_binary("jackhmmer")
+    program = _hmmer._resolve_hmmer_binary("jackhmmer")
     assert subprocess.check_output([program], text=True).strip() == "installed"
+
+    installed.unlink()
+    assert _hmmer._resolve_hmmer_binary("jackhmmer") == str(bundled)
 
 
 def test_missing_binary_has_remedy(monkeypatch):
-    monkeypatch.setattr(hmmer.shutil, "which", lambda *args, **kwargs: None)
+    monkeypatch.setattr(_hmmer.shutil, "which", lambda *args, **kwargs: None)
     monkeypatch.setitem(sys.modules, "hmmer", None)
     with pytest.raises(FileNotFoundError, match="nhmmer.*PATH"):
-        hmmer._resolve_hmmer_binary("nhmmer")
+        _hmmer._resolve_hmmer_binary("nhmmer")

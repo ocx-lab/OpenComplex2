@@ -1,6 +1,9 @@
 """Check reconstruction, atom correspondence and mmCIF output."""
 
+import inspect
 import json
+import subprocess
+import sys
 from unittest.mock import Mock
 
 import numpy as np
@@ -8,8 +11,8 @@ import pytest
 import torch
 
 from opencomplex2 import solver
+from opencomplex2._atoms import AtomSite, ChainInfo
 from opencomplex2.constants import DENSE_ATOMS, GEOM_DIM
-from opencomplex2.features import AtomSite, ChainInfo
 from opencomplex2.parallel import PairGrid
 from opencomplex2.prediction import Atom, Prediction
 
@@ -61,6 +64,24 @@ def prediction(monkeypatch):
     result = _reconstruct(_features())
     dense.zero_()
     return result
+
+
+def test_prediction_is_a_result_without_a_public_chain_constructor():
+    assert "_chains" not in inspect.signature(Prediction).parameters
+    with pytest.raises(TypeError, match="Model.predict"):
+        Prediction()
+
+
+def test_result_types_can_be_imported_without_the_model():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from opencomplex2 import Atom, Metrics, Prediction, PredictionSummary; "
+            "assert not {'torch', 'scipy', 'opencomplex2.features'} & sys.modules.keys()",
+        ],
+        check=True,
+    )
 
 
 def test_export_order_precision_and_cyclization(prediction):

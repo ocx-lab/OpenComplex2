@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import re
 from functools import cache, lru_cache
+from typing import TYPE_CHECKING, NamedTuple
 
 from .constants import ATOM_TO_SLOT
+
+if TYPE_CHECKING:
+    from rdkit.Chem.rdchem import Mol
 
 # The insertion order of these tables determines the checkpoint residue IDs.
 _AA_SIDE = {
@@ -93,18 +97,54 @@ RES_MAPS = {
 RES_MAPS["protein"].update({f"[{name}]": name for name in _MODIFIED_AA})
 
 
-def _make_template(atom_names: str, bond_str: str, frame: tuple[str, ...], link: tuple[str, str]):
+class _AtomSlot(NamedTuple):
+    name: str
+    element: str
+    export_order: int
+    sparse_slot: int
+
+
+class _ResidueTemplate(NamedTuple):
+    atoms: tuple[_AtomSlot, ...]
+    bonds: tuple[tuple[int, int], ...]
+    head: int
+    tail: int
+
+
+class _AtomTokenSpec(NamedTuple):
+    name: str
+    element: str
+    type_id: int
+    achiral: bool
+
+
+class _AtomGraph(NamedTuple):
+    atoms: tuple[_AtomTokenSpec, ...]
+    bonds: tuple[tuple[int, int, int], ...]
+
+
+class _ModifiedTemplate(NamedTuple):
+    graph: _AtomGraph
+    head: int
+    tail: int
+
+
+def _make_template(
+    atom_names: str, bond_str: str, frame: tuple[str, ...], *, head: str, tail: str
+) -> _ResidueTemplate:
     export_atoms = atom_names.split()
     export_order = {a: i for i, a in enumerate(export_atoms)}
     ordered = [*frame, *(a for a in export_atoms if a not in frame)]
     loc = {a: i for i, a in enumerate(ordered)}
-    atoms = tuple((a, a[0], export_order[a], ATOM_TO_SLOT[a]) for a in ordered)
+    atoms = tuple(_AtomSlot(a, a[0], export_order[a], ATOM_TO_SLOT[a]) for a in ordered)
     bonds = tuple((loc[u], loc[v]) for u, v in (b.split("-") for b in bond_str.split()))
-    return atoms, bonds, loc[link[0]], loc[link[1]]
+    return _ResidueTemplate(atoms, bonds, head=loc[head], tail=loc[tail])
 
 
 RESIDUE_TEMPLATES = {
-    aa: _make_template(f"N CA C O {sa}", f"N-CA CA-C C-O {sb}", ("CA", "N", "C"), ("C", "N"))
+    aa: _make_template(
+        f"N CA C O {sa}", f"N-CA CA-C C-O {sb}", ("CA", "N", "C"), head="N", tail="C"
+    )
     for aa, (sa, sb) in _AA_SIDE.items()
 }
 for _r in ("DA", "DC", "DG", "DT", "A", "C", "G", "U"):
@@ -115,7 +155,7 @@ for _r in ("DA", "DC", "DG", "DT", "A", "C", "G", "U"):
         else (_DNA_BB.replace("C2'", "C2' O2'"), f"{_DNA_BONDS} C2'-O2'")
     )
     RESIDUE_TEMPLATES[_r] = _make_template(
-        f"{_atoms} {_ba}", f"{_bonds} {_bb}", ("C1'", "O4'", "C2'"), ("O3'", "P")
+        f"{_atoms} {_ba}", f"{_bonds} {_bb}", ("C1'", "O4'", "C2'"), head="P", tail="O3'"
     )
 
 
@@ -138,7 +178,7 @@ def _atom_type_id(atomic_number: int, stereo: str) -> int:
 
 
 @cache
-def modified_template(name: str):
+def modified_template(name: str) -> _ModifiedTemplate:
     """Expand a modified residue into atom tokens with peptide link indices."""
     _, atom_str, side_bonds = _MODIFIED_AA[name]
     atomic_numbers = {"C": 6, "N": 7, "O": 8, "P": 15, "S": 16, "SE": 34}
@@ -148,20 +188,22 @@ def modified_template(name: str):
         elem = "SE" if atom == "SE" else atom[0]
         loc[atom] = idx
         # Polymer atom tokens use single-point frames, including atoms with a CCD R/S label.
-        atoms.append((atom, elem, _atom_type_id(atomic_numbers[elem], stereo or "N"), True))
+        type_id = _atom_type_id(atomic_numbers[elem], stereo or "N")
+        atoms.append(_AtomTokenSpec(atom, elem, type_id, achiral=True))
     bonds = []
     for bond in f"N-CA CA-C C=O CA-CB {side_bonds}".split():
         u, sep, v = re.split("([-=])", bond)
         bonds.append((loc[u], loc[v], 2 if sep == "=" else 1))
-    return atoms, bonds, loc["N"], loc["C"]
+    graph = _AtomGraph(tuple(atoms), tuple(bonds))
+    return _ModifiedTemplate(graph, head=loc["N"], tail=loc["C"])
 
 
 @lru_cache(maxsize=32)
-def _smiles_template(smiles: str):
+def _smiles_template(smiles: str) -> tuple[Mol, _AtomGraph | None]:
     try:
         from rdkit import Chem, rdBase
     except ImportError as exc:
-        raise ImportError("Ligands require RDKit. Install the 'ligands' extra or rdkit.") from exc
+        raise ImportError("Ligands require RDKit. Install the 'ligands' extra or rdkit") from exc
 
     # Suppress parser diagnostics that include the original SMILES.
     with rdBase.BlockLogs():
@@ -189,15 +231,13 @@ def _smiles_template(smiles: str):
     return mol, None if unassigned else _embed_smiles(mol, 42)
 
 
-def parse_smiles(smiles: str, seed: int):
+def parse_smiles(smiles: str, seed: int) -> _AtomGraph:
     """Resample unspecified tetrahedral centres and reuse the ligand graph otherwise."""
     mol, fixed_graph = _smiles_template(smiles)
     return fixed_graph if fixed_graph is not None else _embed_smiles(mol, seed)
 
 
-def _embed_smiles(
-    mol, seed: int
-) -> tuple[tuple[tuple[str, str, int, bool], ...], tuple[tuple[int, int, int], ...]]:
+def _embed_smiles(mol: Mol, seed: int) -> _AtomGraph:
     from rdkit import Chem
     from rdkit.Chem.rdDistGeom import EmbedMultipleConfs, ETKDGv3
     from rdkit.Chem.rdForceFieldHelpers import UFFOptimizeMoleculeConfs
@@ -225,7 +265,7 @@ def _embed_smiles(
         name = elem if cnt == 0 else f"{elem}{cnt}"
         tag = centres.get(a.GetIdx(), "n").lower()
         type_id = _atom_type_id(a.GetAtomicNum(), tag)
-        atoms_out.append((name, elem.upper(), type_id, tag == "n"))
+        atoms_out.append(_AtomTokenSpec(name, elem.upper(), type_id, achiral=tag == "n"))
 
     stereo_map = {Chem.rdchem.BondStereo.STEREOE: 10, Chem.rdchem.BondStereo.STEREOZ: 20}
     bonds_out = []
@@ -236,4 +276,4 @@ def _embed_smiles(
         u, v = sorted((u, v))
         order = int(b.GetBondTypeAsDouble())  # Kekulized above
         bonds_out.append((u, v, order + (stereo_map.get(b.GetStereo(), 0) if order == 2 else 0)))
-    return tuple(atoms_out), tuple(bonds_out)
+    return _AtomGraph(tuple(atoms_out), tuple(bonds_out))

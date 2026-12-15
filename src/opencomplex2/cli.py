@@ -5,13 +5,13 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import torch.distributed as dist
-
+from . import __version__
 from .inputs import DNA, RNA, Complex, Ligand, Protein, load_chains
-from .model import DEFAULT_CHECKPOINT, check_model_inputs, load_model
-from .msa import DEFAULT_CACHE_SUBDIR, MSASearch
 from .options import (
+    DEFAULT_CACHE_SUBDIR,
+    DEFAULT_CHECKPOINT,
     DEFAULT_COMPILE,
     DEFAULT_DEVICE,
     DEFAULT_SAMPLES,
@@ -22,10 +22,12 @@ from .options import (
     SPREAD_PRESETS,
     InferenceOptions,
     parse_spread,
-    positive_int,
+    validate_positive_int,
     validate_seed,
 )
-from .prediction import Prediction
+
+if TYPE_CHECKING:
+    from .prediction import Prediction
 
 
 def _output_path(directory: Path, prefix: str, index: int) -> Path:
@@ -37,7 +39,7 @@ def _parser() -> argparse.ArgumentParser:
     prefix = "sample"
     parser = argparse.ArgumentParser(
         prog="oc2",
-        usage="%(prog)s INPUT... [OPTIONS]",
+        usage="%(prog)s [OPTIONS]",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "Predict structures and sample ensembles with OpenComplex2.\n\n"
@@ -47,6 +49,7 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
 
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     inputs = parser.add_argument_group(
         "inputs",
         "Supply at least one chain. Repeatable flags follow JSON in the order shown.",
@@ -154,7 +157,7 @@ def _parser() -> argparse.ArgumentParser:
         "--compile",
         action=argparse.BooleanOptionalAction,
         default=DEFAULT_COMPILE,
-        help="Compile pivotal attention (default: %(default)s).",
+        help="Compile pivotal attention with PyTorch.",
     )
     runtime.add_argument(
         "--chunk-size",
@@ -236,9 +239,9 @@ def _report(result: Prediction, path: Path, total: int) -> None:
     )
 
 
-def _run(args: argparse.Namespace) -> None:
+def _validate_request(args: argparse.Namespace) -> tuple[Complex, InferenceOptions]:
     if Path(args.prefix).name != args.prefix or "\\" in args.prefix:
-        raise ValueError("--prefix must be a filename prefix. Use --out-dir for the directory.")
+        raise ValueError("--prefix must be a filename prefix. Use --out-dir for the directory")
     target = _target(args)
     options = InferenceOptions(
         step_stride=args.step_stride,
@@ -248,14 +251,23 @@ def _run(args: argparse.Namespace) -> None:
         online_qkv=args.online_qkv,
     )
     # Reject invalid requests before allocating the model.
-    positive_int("num_samples", args.num_samples)
+    validate_positive_int("num_samples", args.num_samples)
+    validate_positive_int("sp_size", args.sp_size)
     validate_seed(args.seed)
     parse_spread(args.spread)
     if args.msa_enabled and args.msa_path is None:
-        raise ValueError("--msa-enabled requires --msa-path.")
+        raise ValueError("--msa-enabled requires --msa-path")
     if args.msa_pair and not (args.msa_enabled or args.msa_cache_dir):
-        raise ValueError("--msa-pair requires --msa-enabled or --msa-cache-dir.")
+        raise ValueError("--msa-pair requires --msa-enabled or --msa-cache-dir")
+    return target, options
+
+
+def _run(args: argparse.Namespace, target: Complex, options: InferenceOptions) -> None:
+    from .model import check_model_inputs, load_model
+
     if args.msa_enabled or args.msa_cache_dir:
+        from .msa import MSASearch
+
         # Search may launch tools and write files before the process group starts.
         check_model_inputs(args.ckpt, device=args.device, sp_size=args.sp_size)
         search = MSASearch(
@@ -281,11 +293,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     """Write one mmCIF file per sample on rank zero."""
     parser = _parser()
     args = parser.parse_args(argv)
-    initialized = dist.is_initialized()
     try:
-        _run(args)
+        target, options = _validate_request(args)
+
+        import torch.distributed as dist
+
+        initialized = dist.is_initialized()
+        try:
+            _run(args, target, options)
+        finally:
+            if not initialized and dist.is_initialized():
+                dist.destroy_process_group()
     except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
-        parser.exit(1, f"oc2: {exc}\n")
-    finally:
-        if not initialized and dist.is_initialized():
-            dist.destroy_process_group()
+        message = ": ".join([*getattr(exc, "__notes__", ()), str(exc)])
+        parser.exit(1, f"{parser.prog}: error: {message}\n")

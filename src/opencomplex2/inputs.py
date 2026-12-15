@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import ClassVar, TypeAlias
 
 from .chemistry import describe_polymer
-from .options import DEFAULT_SYMMETRY, positive_int
+from .options import DEFAULT_SYMMETRY, validate_positive_int
+
+__all__ = ["DNA", "RNA", "Chain", "Complex", "Ligand", "Protein", "Target"]
 
 _Path: TypeAlias = str | os.PathLike[str]
 
@@ -52,7 +54,7 @@ class Protein:
     cyclic: bool = False
 
     def __post_init__(self) -> None:
-        positive_int("copies", self.copies)
+        validate_positive_int("copies", self.copies)
         _check_path("a3m", self.a3m)
         if not isinstance(self.cyclic, bool):
             raise TypeError("cyclic must be a boolean")
@@ -70,7 +72,7 @@ class RNA:
     copies: int = 1
 
     def __post_init__(self) -> None:
-        positive_int("copies", self.copies)
+        validate_positive_int("copies", self.copies)
         _check_path("a3m", self.a3m)
         object.__setattr__(self, "sequence", _sequence(self.kind, self.sequence))
 
@@ -85,7 +87,7 @@ class DNA:
     copies: int = 1
 
     def __post_init__(self) -> None:
-        positive_int("copies", self.copies)
+        validate_positive_int("copies", self.copies)
         object.__setattr__(self, "sequence", _sequence(self.kind, self.sequence))
 
 
@@ -98,7 +100,7 @@ class Ligand:
     copies: int = 1
 
     def __post_init__(self) -> None:
-        positive_int("copies", self.copies)
+        validate_positive_int("copies", self.copies)
         object.__setattr__(self, "smiles", _nonempty("smiles", self.smiles))
 
 
@@ -107,7 +109,17 @@ Chain: TypeAlias = Protein | RNA | DNA | Ligand
 
 @dataclass(frozen=True)
 class Complex:
-    """Ordered chains for one prediction. Global symmetry applies after chain copies."""
+    """An ordered assembly for a single prediction.
+
+    Parameters
+    ----------
+    chains : sequence of Chain
+        One or more chains. Each chain's copies expand in place.
+    paired_a3m : str or path-like, optional
+        Paired alignment in protein and RNA entity order.
+    sym : int
+        Whole-assembly symmetry multiplier from 1 to 60, applied after copies.
+    """
 
     chains: tuple[Chain, ...]
     paired_a3m: _Path | None
@@ -128,7 +140,7 @@ class Complex:
         if not all(isinstance(chain, Chain) for chain in ordered):
             raise TypeError("Each chain must be a Protein, RNA, DNA or Ligand")
         _check_path("paired_a3m", paired_a3m)
-        positive_int("sym", sym)
+        validate_positive_int("sym", sym)
         if sym > 60:
             raise ValueError("sym must be in [1, 60]")
         object.__setattr__(self, "chains", ordered)
@@ -153,7 +165,7 @@ def as_complex(target: Target) -> Complex:
     if isinstance(target, Chain):
         return Complex([target])
     raise TypeError(
-        "Expected one target. Use Complex([...]) for one assembly or loop over separate targets."
+        "Expected one target. Use Complex([...]) for one assembly or loop over separate targets"
     )
 
 
@@ -177,7 +189,7 @@ def freeze_target(target: Target) -> Complex:
     return Complex(chains, paired_a3m=paired, sym=assembly.sym)
 
 
-def _json_chain(item: dict) -> Chain:
+def _json_chain(item: object) -> Chain:
     if not isinstance(item, dict):
         raise TypeError("Expected an object with type and seq")
     if "type" not in item or "seq" not in item:
@@ -217,6 +229,8 @@ def load_chains(path: _Path) -> list[Chain]:
     for index, item in enumerate(entries):
         try:
             chains.append(_json_chain(item))
-        except (ValueError, TypeError) as exc:
-            raise type(exc)(f"JSON chain {index + 1}: {exc}") from exc
+        except TypeError as exc:
+            raise TypeError(f"JSON chain {index + 1}: {exc}") from exc
+        except ValueError as exc:
+            raise ValueError(f"JSON chain {index + 1}: {exc}") from exc
     return chains

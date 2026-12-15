@@ -4,15 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from string import ascii_uppercase
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    import numpy as np
-    from numpy.typing import NDArray
+import numpy as np
+from numpy.typing import NDArray
 
-    from .features import ChainInfo
-    from .prediction import Atom
-
+from ._atoms import Atom, ChainInfo
 
 _POLYMER_TYPES = {
     "protein": "polypeptide(L)",

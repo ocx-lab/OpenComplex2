@@ -2,9 +2,14 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TypeAlias
 
+__all__ = ["InferenceOptions"]
+
 Spread: TypeAlias = str | int | Sequence[str | int]
+DEFAULT_CACHE_SUBDIR = "a3m"
+DEFAULT_CHECKPOINT = Path(__file__).with_name("oc2_params.pt")
 DEFAULT_SEED = 42
 DEFAULT_SPREAD = "low"
 DEFAULT_SAMPLES = 1
@@ -26,27 +31,40 @@ SPREAD_PRESETS = {
 ACTIVE_SPREADS = {c for codes in SPREAD_PRESETS.values() for c in codes}
 
 
-def validate_seed(seed: int) -> None:
-    if type(seed) is not int:
-        raise TypeError("seed must be an integer.")
-    if not 0 <= seed < 2**32:
-        raise ValueError("seed must be in [0, 2**32) for NumPy sampling.")
-
-
-def positive_int(name: str, value: int) -> None:
+def validate_integer(name: str, value: int) -> None:
     if type(value) is not int:
-        raise TypeError(f"{name} must be an integer.")
+        raise TypeError(f"{name} must be an integer")
+
+
+def validate_seed(seed: int) -> None:
+    validate_integer("seed", seed)
+    if not 0 <= seed < 2**32:
+        raise ValueError("seed must be in [0, 2**32) for NumPy sampling")
+
+
+def validate_positive_int(name: str, value: int) -> None:
+    validate_integer(name, value)
     if value < 1:
-        raise ValueError(f"{name} must be positive.")
+        raise ValueError(f"{name} must be positive")
 
 
 @dataclass(frozen=True, kw_only=True)
 class InferenceOptions:
     """Advanced denoising, compression and memory controls for one request.
 
-    step_stride spans a 10,000-step schedule. Each noise level runs self_cond_iters
-    passes. compress_target sets a token budget for eligible protein regions.
-    chunk_size counts tokens along each tile axis. Online QKV projects one tile at a time.
+    Parameters
+    ----------
+    step_stride : int
+        Positive stride through the 10,000-step diffusion schedule.
+    self_cond_iters : int
+        Number of self-conditioning passes at each noise level.
+    compress_target : int, optional
+        Target token count when compressing eligible protein regions.
+    chunk_size : int, optional
+        Tile width in tokens. The automatic setting uses dense attention
+        through 512 tokens and tiles of 256 above that.
+    online_qkv : bool
+        Recompute projections per tile. Requires an explicit `chunk_size`.
     """
 
     step_stride: int = 500
@@ -56,16 +74,16 @@ class InferenceOptions:
     online_qkv: bool = False
 
     def __post_init__(self) -> None:
-        positive_int("step_stride", self.step_stride)
-        positive_int("self_cond_iters", self.self_cond_iters)
+        validate_positive_int("step_stride", self.step_stride)
+        validate_positive_int("self_cond_iters", self.self_cond_iters)
         if self.compress_target is not None:
-            positive_int("compress_target", self.compress_target)
+            validate_positive_int("compress_target", self.compress_target)
         if self.chunk_size is not None:
-            positive_int("chunk_size", self.chunk_size)
+            validate_positive_int("chunk_size", self.chunk_size)
         if not isinstance(self.online_qkv, bool):
-            raise TypeError("online_qkv must be a boolean.")
+            raise TypeError("online_qkv must be a boolean")
         if self.online_qkv and self.chunk_size is None:
-            raise ValueError("online_qkv=True requires an explicit positive chunk_size.")
+            raise ValueError("online_qkv=True requires an explicit positive chunk_size")
 
 
 def parse_spread(spec: Spread) -> tuple[int, ...]:
@@ -73,14 +91,14 @@ def parse_spread(spec: Spread) -> tuple[int, ...]:
     if isinstance(spec, (str, int)):
         spec = (spec,)
     if not isinstance(spec, Sequence) or isinstance(spec, (bytes, bytearray)):
-        raise TypeError("spread must be a preset, an integer or a sequence of these.")
+        raise TypeError("spread must be a preset, an integer or a sequence of these")
     if not spec:
-        raise ValueError("spread must contain at least one preset or code.")
+        raise ValueError("spread must contain at least one preset or code")
 
     codes = []
     for entry in spec:
         if not isinstance(entry, (str, int)) or isinstance(entry, bool):
-            raise TypeError("Each spread must be a string or an integer.")
+            raise TypeError("Each spread must be a string or an integer")
         for part in str(entry).split(","):
             key = part.strip().lower().replace("-", "_").replace(" ", "_")
             if key in SPREAD_PRESETS:
@@ -90,7 +108,7 @@ def parse_spread(spec: Spread) -> tuple[int, ...]:
             else:
                 raise ValueError(
                     f"Unknown spread {part!r}. Choose from {list(SPREAD_PRESETS)} "
-                    f"or {sorted(ACTIVE_SPREADS)}."
+                    f"or {sorted(ACTIVE_SPREADS)}"
                 )
     return tuple(codes)
 
@@ -107,7 +125,7 @@ class SamplingPlan:
     def __post_init__(self) -> None:
         validate_seed(self.seed)
         if not isinstance(self.options, InferenceOptions):
-            raise TypeError("options must be an InferenceOptions instance or None.")
+            raise TypeError("options must be an InferenceOptions instance or None")
 
     def spread_at(self, index: int) -> int:
         return self.spreads[index % len(self.spreads)]

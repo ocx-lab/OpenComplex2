@@ -12,12 +12,12 @@ from torch.distributed.device_mesh import DeviceMesh
 class PairGrid:
     """Rank (r, c) owns the (i, k) pair tile. Only the pivot j spans the full sequence."""
 
-    def __init__(self, n: int, device: torch.device, mesh: DeviceMesh | None = None):
+    def __init__(self, n: int, device: torch.device, mesh: DeviceMesh | None = None) -> None:
         self.n, self.mesh = n, mesh
         size = mesh.size(0) if mesh is not None else 1
         coordinate = mesh.get_coordinate() if mesh is not None else (0, 0)
         if coordinate is None:
-            raise RuntimeError("This rank does not belong to the OC2 process grid.")
+            raise RuntimeError("This rank does not belong to the OC2 process grid")
         r, c = coordinate
         self.rank, self.peer = r * size + c, c * size + r
         self.block = b = (n + size - 1) // size
@@ -53,7 +53,7 @@ def grid_device(device: torch.device, sp_size: int) -> torch.device:
         world = int(os.environ["WORLD_SIZE"])
     if world != sp_size**2:
         raise ValueError(
-            f"sp_size={sp_size} requires {sp_size**2} processes launched with torchrun."
+            f"sp_size={sp_size} requires {sp_size**2} processes launched with torchrun"
         )
     if world > 1 and device.type == "cuda" and "LOCAL_RANK" in os.environ:
         return torch.device("cuda", int(os.environ["LOCAL_RANK"]))

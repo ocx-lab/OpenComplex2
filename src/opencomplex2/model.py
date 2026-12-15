@@ -6,8 +6,9 @@ import os
 import pickle
 import random
 from collections.abc import Iterator
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -19,6 +20,7 @@ from .inputs import Complex, Target, freeze_target
 from .msa import Alignments, load_alignments
 from .network import OC2Denoiser, pivotal_attention_chunk
 from .options import (
+    DEFAULT_CHECKPOINT,
     DEFAULT_COMPILE,
     DEFAULT_DEVICE,
     DEFAULT_SAMPLES,
@@ -29,36 +31,37 @@ from .options import (
     SamplingPlan,
     Spread,
     parse_spread,
-    positive_int,
+    validate_integer,
+    validate_positive_int,
 )
 from .parallel import grid_device, setup_grid
 from .prediction import Prediction
 from .randomness import initialization_draws, preserve_randomness, sample_randomness
 from .solver import reconstruct
 
-DEFAULT_CHECKPOINT = Path(__file__).with_name("oc2_params.pt")
+__all__ = ["Model", "load_model"]
 _Path = str | os.PathLike[str]
 
 
 def check_model_inputs(ckpt: _Path, *, device: str, sp_size: int) -> tuple[Path, torch.device]:
     """Check the checkpoint, device and launch size before starting expensive work."""
-    positive_int("sp_size", sp_size)
+    validate_positive_int("sp_size", sp_size)
     path = Path(ckpt).absolute()
     if not path.is_file():
         raise FileNotFoundError(
             f"Checkpoint not found at {path}. Supply the local oc2_params.pt path "
-            "to load_model or --ckpt. See the README for the expected SHA-256."
+            "to load_model or --ckpt. See the README for the expected SHA-256"
         )
     backend = grid_device(torch.device(device), sp_size)
     if backend.type not in ("cpu", "cuda"):
-        raise ValueError("Use a CPU or CUDA device.")
+        raise ValueError("Use a CPU or CUDA device")
     if backend.type == "cuda":
         if not torch.cuda.is_available():
             raise RuntimeError(
-                "CUDA is unavailable. Use device='cpu', compile=False or --device cpu --no-compile."
+                "CUDA is unavailable. Use device='cpu', compile=False or --device cpu --no-compile"
             )
         if backend.index is not None and backend.index >= torch.cuda.device_count():
-            raise ValueError(f"Device {backend} is unavailable. Check the visible CUDA devices.")
+            raise ValueError(f"Device {backend} is unavailable. Check the visible CUDA devices")
     return path, backend
 
 
@@ -71,11 +74,25 @@ def load_model(
 ) -> Model:
     """Load a local OC2 state dict once, preserving its parameter dtypes.
 
-    Use torchrun with sp_size ** 2 processes for a square sequence grid.
-    With no path, look for oc2_params.pt beside this module. No files are downloaded.
+    Parameters
+    ----------
+    ckpt : str or path-like
+        Local weights. Defaults to `oc2_params.pt` in the package directory.
+    device : str
+        PyTorch device, such as `"cuda"`, `"cuda:0"` or `"cpu"`.
+    compile : bool
+        Compile pivotal attention with PyTorch on first use.
+    sp_size : int
+        Width of the sequence-parallel grid. Launch `sp_size ** 2` processes
+        with torchrun for widths greater than one.
+
+    Returns
+    -------
+    Model
+        A predictor that reuses the loaded weights across sequential requests.
     """
     if not isinstance(compile, bool):
-        raise TypeError("compile must be a boolean.")
+        raise TypeError("compile must be a boolean")
     path, backend = check_model_inputs(ckpt, device=device, sp_size=sp_size)
     if backend.type == "cuda" and backend.index is None:
         backend = torch.device("cuda", torch.cuda.current_device())
@@ -89,7 +106,7 @@ def load_model(
             weights = torch.load(path, map_location=backend, weights_only=True)
         except (pickle.UnpicklingError, EOFError) as exc:
             raise ValueError(
-                f"Cannot read OC2 weights at {path}. Check the file and its SHA-256."
+                f"Cannot read OC2 weights at {path}. Check the file and its SHA-256"
             ) from exc
         network.load_state_dict(weights, strict=True, assign=True)
         network.eval()
@@ -137,13 +154,27 @@ class Model:
     ) -> Prediction | None:
         """Compute one zero-based sample without generating earlier samples.
 
-        Use the same seed, spread and options as the original sample request.
-        The default selects its first structure. Distributed workers return None.
+        Parameters
+        ----------
+        target : Target
+            One chain or an ordered `Complex`.
+        seed : int
+            Original request seed in [0, 2**32).
+        sample_index : int
+            Zero-based index in the corresponding `sample` request.
+        spread : str, int or sequence
+            Original preset, code or cycle. The index selects the active code.
+        options : InferenceOptions, optional
+            Denoising, compression and memory settings for this request.
+
+        Returns
+        -------
+        Prediction or None
+            The requested structure on rank zero. Other ranks return `None`.
         """
-        if type(sample_index) is not int:
-            raise TypeError("sample_index must be an integer.")
+        validate_integer("sample_index", sample_index)
         if sample_index < 0:
-            raise ValueError("sample_index must be zero or greater.")
+            raise ValueError("sample_index must be zero or greater")
         indices = range(sample_index, sample_index + 1)
         return next(self._request(target, indices, seed, spread, options))
 
@@ -158,11 +189,28 @@ class Model:
     ) -> Iterator[Prediction | None]:
         """Yield one structure at a time, cycling spread codes from index zero.
 
-        Paths and settings are fixed now. A3Ms are read on the first iteration.
-        The sample at each index is independent of the total count and other calls.
-        Advance all ranks together. Only rank zero receives predictions.
+        Paths and settings are fixed at call time. A3Ms are read on first iteration.
+
+        Parameters
+        ----------
+        target : Target
+            One chain or an ordered `Complex`.
+        num_samples : int
+            Positive sample count. Changing it leaves earlier samples unchanged.
+        seed : int
+            Request seed in [0, 2**32), shared by all ranks.
+        spread : str, int or sequence
+            Preset, code or ordered cycle. For example, `"idp"` cycles through 37, 41, 45.
+        options : InferenceOptions, optional
+            Denoising, compression and memory settings shared by the samples.
+
+        Yields
+        ------
+        Prediction or None
+            One structure per index on rank zero. Advance all ranks together,
+            including workers that receive `None`.
         """
-        positive_int("num_samples", num_samples)
+        validate_positive_int("num_samples", num_samples)
         return self._request(target, range(num_samples), seed, spread, options)
 
     def _request(
@@ -229,15 +277,22 @@ class Model:
                 sp_size=self._sp_size,
                 spread=spread,
             )
-        except (ValueError, TypeError, ImportError, torch.OutOfMemoryError) as exc:
-            raise type(exc)(f"Sample {index} failed during {stage}: {exc}") from exc
         except Exception as exc:
-            raise RuntimeError(f"Sample {index} failed during {stage}: {exc}") from exc
+            context = f"Sample {index} failed during {stage}"
+            if type(exc) in (ValueError, TypeError, RuntimeError, torch.OutOfMemoryError):
+                raise type(exc)(f"{context}: {exc}") from exc
+            if isinstance(exc, (OSError, ImportError, ValueError, TypeError, RuntimeError)):
+                # Reconstructing subclasses can lose filenames, codec offsets or import paths.
+                if add_note := getattr(exc, "add_note", None):
+                    add_note(context)
+                raise
+            raise RuntimeError(f"{context}: {exc}") from exc
 
 
-def _compilation_limits(compiled: bool):
+def _compilation_limits(compiled: bool) -> AbstractContextManager[Any]:
     if not compiled:
         return nullcontext()
+    from torch._dynamo import config
+
     # Different tile sizes can trigger recompilation. Keep this change local to diffusion.
-    config = torch._dynamo.config
     return config.patch(cache_size_limit=max(config.cache_size_limit, 64))

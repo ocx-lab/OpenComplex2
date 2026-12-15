@@ -61,8 +61,8 @@ def sample_geometry(
     while True:
         ab_t = alpha_bars[t]
         time_embedding = model.time_embedding(ab_t)
-        passes_left = options.self_cond_iters
-        while True:
+        raw_x0 = None
+        for pass_index in range(options.self_cond_iters):
             z = model.embedder(
                 x_t,
                 features["tau"],
@@ -86,12 +86,10 @@ def sample_geometry(
             )
             del z
             anchor_distances = torch.gather(raw_x0, -1, anchor_index)
-            passes_left -= 1
-            if passes_left == 0:
-                break
-            # Between passes only the anchor distances are needed.
-            del raw_x0
+            if pass_index + 1 < options.self_cond_iters:
+                raw_x0 = None
 
+        assert raw_x0 is not None
         pred_x0 = _mask_geometry_(raw_x0.float(), features)
         del raw_x0
         if t == 0:

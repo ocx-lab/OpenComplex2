@@ -7,8 +7,9 @@ import pytest
 import torch
 
 from opencomplex2 import DNA, RNA, Atom, Complex, Ligand, Protein
+from opencomplex2._atoms import AtomSite, ChainInfo
 from opencomplex2.constants import DENSE_ATOMS
-from opencomplex2.features import AtomSite, ChainInfo, prepare_features
+from opencomplex2.features import prepare_features
 from opencomplex2.mmcif import chain_id, mmcif_lines
 from opencomplex2.msa import load_alignments
 from opencomplex2.prediction import export_atoms

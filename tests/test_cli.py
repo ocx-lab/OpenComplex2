@@ -1,6 +1,9 @@
 """Parse real oc2 commands and write mmCIF files without loading trained weights."""
 
 import json
+import subprocess
+import sys
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from shlex import split
 from unittest.mock import Mock
@@ -11,7 +14,7 @@ import torch
 
 import opencomplex2 as oc2
 from opencomplex2 import cli
-from opencomplex2.features import ChainInfo
+from opencomplex2._atoms import ChainInfo
 
 
 @pytest.fixture
@@ -20,12 +23,12 @@ def loader(monkeypatch, tmp_path):
     model = Mock(spec=oc2.Model, is_master=True)
     model.sample.return_value = iter(())
     load = Mock(return_value=model)
-    monkeypatch.setattr(cli, "load_model", load)
+    monkeypatch.setattr("opencomplex2.model.load_model", load)
     return load
 
 
 def _prediction(index, spread, radius=None):
-    return oc2.Prediction(
+    return oc2.Prediction._create(
         request_seed=42,
         sample_index=index,
         sp_size=1,
@@ -34,7 +37,7 @@ def _prediction(index, spread, radius=None):
         metrics=oc2.Metrics(0.125, 0.75, "C", radius),
         atoms=(oc2.Atom("A", 1, "GLY", "CA", "C", False),),
         coordinates=np.array([[index, 0, 0]], dtype=np.float32),
-        _chains=(ChainInfo(1, "protein", ("GLY",), False),),
+        chains=(ChainInfo(1, "protein", ("GLY",), False),),
     )
 
 
@@ -185,8 +188,44 @@ def test_help_requires_no_model(loader, capsys):
         cli.main(["--help"])
     assert exit_status.value.code == 0
     help_text = capsys.readouterr().out
+    assert help_text.startswith("usage: oc2 [OPTIONS]")
     assert "--paired-a3m" in help_text and "--no-compile" in help_text
     loader.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("args", "status"),
+    [
+        (["--help"], 0),
+        (["--version"], 0),
+        (["chains.json"], 2),
+        (["--protein", "AG", "--seed", "-1"], 1),
+        (["--protein", "AG", "--sp-size", "0"], 1),
+    ],
+)
+def test_cli_early_exits_do_not_import_runtime_dependencies(args, status):
+    process = subprocess.run(
+        [sys.executable, "-X", "importtime", "-m", "opencomplex2", *args],
+        text=True,
+        capture_output=True,
+    )
+    assert process.returncode == status, process.stderr
+    imported = {
+        line.rsplit("|", 1)[-1].strip().split(".")[0]
+        for line in process.stderr.splitlines()
+        if line.startswith("import time:")
+    }
+    assert "argparse" in imported
+    assert imported.isdisjoint({"torch", "scipy", "numpy", "filelock", "hmmer", "rdkit", "lmdb"})
+    if status:
+        assert "oc2: error:" in process.stderr
+    elif "--version" in args:
+        assert process.stdout.strip() == f"oc2 {oc2.__version__}"
+        try:
+            installed = version("opencomplex2")
+        except PackageNotFoundError:
+            installed = "unknown"
+        assert oc2.__version__ == installed
 
 
 def test_cli_msa_path_and_enabled_flags(loader, tmp_path, monkeypatch):

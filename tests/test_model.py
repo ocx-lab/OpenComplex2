@@ -1,6 +1,7 @@
 """Exercise public request lifetimes, index selection and RNG isolation without weights."""
 
 import random
+import sys
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from unittest.mock import patch
@@ -234,3 +235,24 @@ def test_second_failure_releases_state_and_keeps_first_result(predictor, monkeyp
         assert list(samples) == []
     assert before == _states()
     assert predictor.predict(target).mmcif == first.mmcif
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        FileNotFoundError(2, "missing file", "missing.dat"),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte"),
+        ModuleNotFoundError("optional dependency", name="optional", path="extension.so"),
+    ],
+)
+def test_sample_preserves_structured_exceptions(predictor, failure):
+    before = _states()
+    with (
+        patch.object(model, "prepare_features", side_effect=failure),
+        pytest.raises(type(failure)) as caught,
+    ):
+        predictor.predict(oc2.Protein("A"), sample_index=4)
+    assert caught.value is failure
+    if sys.version_info >= (3, 11):
+        assert "Sample 4 failed during feature preparation" in failure.__notes__
+    assert _states() == before

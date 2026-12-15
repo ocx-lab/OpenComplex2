@@ -15,17 +15,22 @@ from typing import NamedTuple, TypeVar, cast
 import numpy as np
 from filelock import FileLock
 
+from ._hmmer import _run_hmmer_search
 from .chemistry import describe_polymer
 from .constants import MAX_MSA_SEQS
-from .hmmer import _run_hmmer_search
 from .inputs import DNA, RNA, Chain, Complex, Ligand, Protein, Target, as_complex, expanded_chains
+from .options import DEFAULT_CACHE_SUBDIR
 from .pairing import paired_hits
+
+__all__ = ["MSASearch"]
 
 _Target = TypeVar("_Target", bound=Target)
 
+_MAX_INSERTIONS = 32
+_RNA_LOWERCASE_BIT = 0x20
+
 DEFAULT_PROTEIN_DBS: tuple[str, ...] = ("sbfd_hits", "uniref90_hits", "mgnify_hits")
 DEFAULT_RNA_DBS: tuple[str, ...] = ("rf95", "rc95")
-DEFAULT_CACHE_SUBDIR = "a3m"
 DEFAULT_HMMER_CPUS = 8
 DEFAULT_MAX_HITS_PER_DB = 9999
 
@@ -77,12 +82,19 @@ def _a3m_records(path: Path, raw: bytes) -> list[tuple[str, str]]:
 
 
 class MSASearch:
-    """Resolve supplied A3Ms, then cache hits, then optional local searches.
+    """Use supplied A3Ms first, then cached files, then optional local searches.
 
-    With only cache_dir, a missing file raises FileNotFoundError. Pass msa_path
-    to search local FASTA databases on a miss. The cache defaults to msa_path/a3m.
-    Set pair=True to also resolve species-paired hits for multi-entity inputs.
-    Building a new pairing requires your own taxonomy.mdb and taxonomy_all.npz.
+    Parameters
+    ----------
+    msa_path : str or path-like, optional
+        Directory of local FASTA databases for HMMER. If omitted, supply
+        `cache_dir`. A cache miss then raises `FileNotFoundError`.
+    cache_dir : str or path-like, optional
+        Directory for cached alignments. Defaults to `<msa_path>/a3m`.
+    pair : bool, optional
+        Resolve a missing paired A3M for two or more protein or RNA entities.
+        Building a new pairing requires your own `taxonomy.mdb` and
+        `taxonomy_all.npz` in `msa_path`.
     """
 
     def __init__(
@@ -93,7 +105,7 @@ class MSASearch:
         pair: bool = False,
     ) -> None:
         if not isinstance(pair, bool):
-            raise TypeError("pair must be a boolean.")
+            raise TypeError("pair must be a boolean")
         self.pair = pair
         self.msa_path = Path(msa_path) if msa_path is not None else None
         if cache_dir is not None:
@@ -101,7 +113,7 @@ class MSASearch:
         elif self.msa_path is not None:
             self.cache_dir = self.msa_path / DEFAULT_CACHE_SUBDIR
         else:
-            raise ValueError("Provide msa_path, cache_dir, or both.")
+            raise ValueError("Provide msa_path, cache_dir, or both")
 
     def _databases_for(self, kind: str) -> list[tuple[str, Path]]:
         assert self.msa_path is not None
@@ -114,7 +126,7 @@ class MSASearch:
         if not available:
             expected = ", ".join(f"{name}.fasta" for name in names)
             raise FileNotFoundError(
-                f"No {kind} sequence databases found in {self.msa_path} (expected {expected})."
+                f"No {kind} sequence databases found in {self.msa_path} (expected {expected})"
             )
         return available
 
@@ -180,7 +192,7 @@ class MSASearch:
         return replace(assembly, paired_a3m=path)
 
     def complete(self, target: _Target) -> _Target:
-        """Resolve supplied and cached A3Ms, searching with HMMER when msa_path is set."""
+        """Return a chain or complex of the same type with resolved A3M paths."""
         assembly = as_complex(target)
         supplied = {
             _entity_key(chain): chain.a3m
@@ -238,15 +250,17 @@ def _parse_a3m(path: Path, raw: bytes, width: int) -> _Rows:
         for char in sequence:
             if char == "-" or "A" <= char <= "Z":
                 aligned.append(ord(char))
-                gaps.append(min(count, 32))
+                gaps.append(min(count, _MAX_INSERTIONS))
                 count = 0
             elif index > 0 and "a" <= char <= "z":
                 count += 1
         if len(aligned) != width:
             raise ValueError(f"A3M {path} row {index} length {len(aligned)} != expected {width}")
-        gaps.append(min(count, 32))
+        gaps.append(min(count, _MAX_INSERTIONS))
         letters.append(aligned)
-        insertions.append([min(a + b, 32) for a, b in zip(gaps, gaps[1:], strict=False)])
+        insertions.append(
+            [min(a + b, _MAX_INSERTIONS) for a, b in zip(gaps, gaps[1:], strict=False)]
+        )
     rows = _Rows(np.asarray(letters, dtype=np.int64), np.asarray(insertions, dtype=np.int64))
     for array in rows:
         array.flags.writeable = False
@@ -373,7 +387,7 @@ def sample_alignments(alignments: Alignments) -> tuple[Track, Track, np.ndarray]
         # Group IDs are compared for equality. Every non-DNA entity needs its own ID.
         group_ids[cols] = group
         query_mask[cols] = 1
-        rna_bit = 32 if entity.kind == "rna" else 0
+        rna_bit = _RNA_LOWERCASE_BIT if entity.kind == "rna" else 0
         query[cols] = [ord(char) | rna_bit for char in entity.query]
         rows = entity.rows
         if rows is not None and len(rows.letters) > 1:
@@ -411,7 +425,7 @@ def sample_alignments(alignments: Alignments) -> tuple[Track, Track, np.ndarray]
         columns = alignments.paired_columns
         polymer_query = query[columns]
         # In a mixed alignment only the RNA columns carry the lowercase bit.
-        hits = letters[1:] | (polymer_query & 32)
+        hits = letters[1:] | (polymer_query & _RNA_LOWERCASE_BIT)
         paired.letters[1:, columns] = hits
         paired.insertions[1:, columns] = insertions[1:]
         paired.matches[1:, columns] = hits == polymer_query

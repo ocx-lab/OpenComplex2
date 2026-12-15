@@ -27,7 +27,7 @@ def _resolve_hmmer_binary(program: str) -> str:
     except ImportError as exc:
         raise FileNotFoundError(
             f"HMMER executable {program!r} not found. "
-            "Install the 'hmmer' package or add HMMER to PATH."
+            "Install the 'hmmer' package or add HMMER to PATH"
         ) from exc
     return str(hmmer.path(getattr(hmmer, program)))
 

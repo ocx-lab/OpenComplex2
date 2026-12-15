@@ -370,7 +370,7 @@ def reconstruct(
         best_coords.cpu().numpy(), features["motif_bonds"]
     )
     atoms, coordinates = export_atoms(dense, features["asu_atoms"])
-    return Prediction(
+    return Prediction._create(
         request_seed=request_seed,
         sample_index=sample_index,
         sp_size=sp_size,
@@ -384,5 +384,5 @@ def reconstruct(
         ),
         atoms=atoms,
         coordinates=coordinates,
-        _chains=tuple(features["chains"]) * features["sym_multiplier"],
+        chains=tuple(features["chains"]) * features["sym_multiplier"],
     )

@@ -54,7 +54,7 @@ def paired_hits(
     try:
         import lmdb
     except ImportError as exc:
-        raise ImportError("Species pairing requires lmdb. Install the 'msa' extra.") from exc
+        raise ImportError("Species pairing requires lmdb. Install the 'msa' extra") from exc
 
     taxon_mdb = db_dir / "taxonomy.mdb"
     if not taxon_mdb.is_file():
