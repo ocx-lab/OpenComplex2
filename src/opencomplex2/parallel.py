@@ -44,8 +44,8 @@ class PairGrid:
         return z.transpose(0, 1)
 
 
-def setup_grid(device: torch.device, sp_size: int) -> tuple[torch.device, DeviceMesh | None]:
-    """Join torchrun's world, or reuse an initialized group owned by the application."""
+def grid_device(device: torch.device, sp_size: int) -> torch.device:
+    """Resolve the launch size and local device without joining a process group."""
     world = 1
     if dist.is_initialized():
         world = dist.get_world_size()
@@ -55,14 +55,17 @@ def setup_grid(device: torch.device, sp_size: int) -> tuple[torch.device, Device
         raise ValueError(
             f"sp_size={sp_size} requires {sp_size**2} processes launched with torchrun."
         )
-    if world == 1:
-        return device, None
+    if world > 1 and device.type == "cuda" and "LOCAL_RANK" in os.environ:
+        return torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    return device
+
+
+def setup_grid(device: torch.device, sp_size: int) -> DeviceMesh | None:
+    """Join torchrun's world, or reuse an initialized group owned by the application."""
+    if sp_size == 1:
+        return None
 
     if device.type == "cuda":
-        if "LOCAL_RANK" in os.environ:
-            device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-        elif device.index is None:
-            device = torch.device("cuda", torch.cuda.current_device())
         torch.cuda.set_device(device)
     if not dist.is_initialized():
         if device.type == "cuda":
@@ -71,4 +74,4 @@ def setup_grid(device: torch.device, sp_size: int) -> tuple[torch.device, Device
             dist.init_process_group("gloo")
     mesh = dist.device_mesh.init_device_mesh(device.type, (sp_size, sp_size))
     dist.barrier()
-    return device, mesh
+    return mesh

@@ -30,11 +30,15 @@ def _species_ids(raw: bytes, lineages: np.ndarray, rng: random.Random) -> list[i
     ids = []
     seen = set()
     for token in raw.split(b","):
-        if token.isdigit() and (tid := int(token)) < len(lineages):
-            species = int(lineages[tid, _SPECIES_COLUMN])
-            if species > 0 and species not in seen:
-                seen.add(species)
-                ids.append(species)
+        if not token.isdigit():
+            raise ValueError("Expected comma-separated numeric taxonomy IDs")
+        tid = int(token)
+        if tid >= len(lineages):
+            raise ValueError(f"Taxonomy ID {tid} is outside the table in taxonomy_all.npz")
+        species = int(lineages[tid, _SPECIES_COLUMN])
+        if species > 0 and species not in seen:
+            seen.add(species)
+            ids.append(species)
     if len(ids) > _MAX_LINEAGES_PER_HIT:
         return rng.sample(ids, _MAX_LINEAGES_PER_HIT)
     return ids
@@ -77,9 +81,14 @@ def paired_hits(
                     if target_id.startswith("UniRef90_"):
                         target_id = "UniRef100_" + target_id.removeprefix("UniRef90_")
                     raw_tax = txn.get(target_id.encode("utf-8"))
-                    if not raw_tax:
+                    if raw_tax is None:
                         continue
-                    species_ids = _species_ids(raw_tax, lineages, rng)
+                    try:
+                        species_ids = _species_ids(raw_tax, lineages, rng)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Invalid record for {target_id!r} in {taxon_mdb}: {exc}"
+                        ) from exc
                     if not species_ids:
                         continue
                     aligned = [c for c in seq if c == "-" or "A" <= c <= "Z"]

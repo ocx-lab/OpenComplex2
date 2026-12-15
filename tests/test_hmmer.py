@@ -103,19 +103,24 @@ def test_failed_search_and_missing_output_are_errors(monkeypatch, status, stdout
         hmmer._run_hmmer_search("AC", "rf95", Path("-db.fasta"), is_rna=True, cpus=1, max_hits=1)
 
 
-def test_resolve_native_binary_before_python_wrapper(tmp_path, monkeypatch):
+def test_path_override_takes_precedence_over_installed_program(tmp_path, monkeypatch):
     wrapper = tmp_path / "jackhmmer"
-    wrapper.write_text("from hmmer import jackhmmer_entry\n")
+    wrapper.write_text("#!/bin/sh\n# Replaces 'from hmmer import jackhmmer_entry'\necho custom\n")
     wrapper.chmod(0o755)
-    native = tmp_path / "bin" / "jackhmmer"
-    native.parent.mkdir()
-    native.write_text("native")
-    native.chmod(0o755)
+    installed = tmp_path / "bin" / "jackhmmer"
+    installed.parent.mkdir()
+    installed.write_text("#!/bin/sh\necho installed\n")
+    installed.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(installed.parent / "python"))
+    monkeypatch.setitem(sys.modules, "hmmer", SimpleNamespace(jackhmmer=installed, path=str))
+
     monkeypatch.setenv("PATH", str(tmp_path))
-    monkeypatch.setitem(sys.modules, "hmmer", SimpleNamespace(BIN_DIR=str(native.parent)))
-    assert hmmer._resolve_hmmer_binary("jackhmmer") == str(native)
-    wrapper.write_text("a native PATH override")
-    assert hmmer._resolve_hmmer_binary("jackhmmer") == str(wrapper)
+    program = hmmer._resolve_hmmer_binary("jackhmmer")
+    assert subprocess.check_output([program], text=True).strip() == "custom"
+
+    wrapper.unlink()
+    program = hmmer._resolve_hmmer_binary("jackhmmer")
+    assert subprocess.check_output([program], text=True).strip() == "installed"
 
 
 def test_missing_binary_has_remedy(monkeypatch):

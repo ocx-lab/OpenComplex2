@@ -9,3 +9,6 @@ __pycache__/
 build/
 dist/
 outputs/
+/prediction.cif
+/msa_cache/
+/msa_db/

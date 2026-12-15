@@ -1,15 +1,14 @@
-"""End-to-end searches against small local FASTA fixtures."""
+"""Local searches and species pairing with small, synthetic databases."""
 
 import hashlib
 import random
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from opencomplex2.inputs import RNA, Complex, Protein
 from opencomplex2.msa import MSASearch, load_alignments
-
-pytest.importorskip("hmmer")
 
 
 def _synthetic_sequence(seed, alphabet="ACDEFGHIKLMNPQRSTVWY", length=60):
@@ -17,6 +16,7 @@ def _synthetic_sequence(seed, alphabet="ACDEFGHIKLMNPQRSTVWY", length=60):
 
 
 def test_hmmer_search_protein_writes_default_a3m_subdir_and_reuses_cache(tmp_path, monkeypatch):
+    pytest.importorskip("hmmer")
     import opencomplex2.msa as msa_mod
 
     seq = _synthetic_sequence(42)
@@ -51,6 +51,7 @@ def test_hmmer_search_protein_writes_default_a3m_subdir_and_reuses_cache(tmp_pat
 
 
 def test_hmmer_search_rna_pads_subregion_and_caches_zero_hits(tmp_path):
+    pytest.importorskip("hmmer")
     rna_seq = _synthetic_sequence(15, "ACGU", 100)
     sub = rna_seq[10:91].replace("U", "T")
     msa_path = tmp_path / "msa_db"
@@ -78,70 +79,95 @@ def test_hmmer_search_rna_pads_subregion_and_caches_zero_hits(tmp_path):
     assert zero_rows is not None and zero_rows.letters.shape == (1, len(no_hit_seq))
 
 
-def test_hmmer_search_builds_paired_a3m_from_taxonomy(tmp_path):
+@pytest.fixture
+def taxonomy(tmp_path):
     lmdb = pytest.importorskip("lmdb")
-    import numpy as np
+    lineages = np.zeros((4, 8), dtype=np.int32)
+    lineages[1:, 7] = [100, 100, 200]
+    np.savez(tmp_path / "taxonomy_all.npz", results=lineages)
+    with (
+        lmdb.open(str(tmp_path / "taxonomy.mdb"), subdir=False, map_size=1024 * 1024) as env,
+        env.begin(write=True) as txn,
+    ):
+        txn.put(b"UniRef100_A1", b"1")
+        txn.put(b"UniRef100_A2", b"1")
+        txn.put(b"UniRef100_B1", b"2")
+        txn.put(b"UniRef100_ONLY_A", b"3")
+        txn.put(b"unknown", b"0")
+    return tmp_path
 
+
+def test_search_and_pairing_share_cached_results(taxonomy):
+    pytest.importorskip("hmmer")
     seq_a = _synthetic_sequence(42)
     seq_b = _synthetic_sequence(43)
-    msa_path = tmp_path / "msa_db"
-    msa_path.mkdir()
-    (msa_path / "uniref90_hits.fasta").write_text(
-        f">UniRef90_A1\n{seq_a}\n"
-        f">UniRef90_A2\nA{seq_a[1:]}\n"
-        f">UniRef90_B1\n{seq_b}\n"
-        f">UniRef90_ONLY_A\n{seq_a[:50]}AAAAAAAAAA\n"
-    )
-    lineages = np.zeros((1000, 8), dtype=np.int32)
-    lineages[100] = [2, 2, 2, 2, 2, 2, 10, 100]
-    lineages[200] = [2, 2, 2, 2, 2, 2, 20, 200]
-    np.savez_compressed(msa_path / "taxonomy_all.npz", results=lineages)
-
-    env = lmdb.open(str(msa_path / "taxonomy.mdb"), subdir=False, map_size=1024 * 1024)
-    with env.begin(write=True) as txn:
-        txn.put(b"UniRef100_A1", b"100")
-        txn.put(b"UniRef100_A2", b"100")
-        txn.put(b"UniRef100_B1", b"100")
-        txn.put(b"UniRef100_ONLY_A", b"200")
-    env.close()
-
+    (taxonomy / "uniref90_hits.fasta").write_text(f">UniRef90_A1\n{seq_a}\n>UniRef90_B1\n{seq_b}\n")
     target = Complex([Protein(seq_a), Protein(seq_b)])
-    assert MSASearch(msa_path=msa_path).complete(target).paired_a3m is None
-    search = MSASearch(msa_path=msa_path, pair=True)
+    assert MSASearch(msa_path=taxonomy).complete(target).paired_a3m is None
+    search = MSASearch(msa_path=taxonomy, pair=True)
     completed = search.complete(target)
-    assert completed.paired_a3m is not None
-    assert Path(completed.paired_a3m).parent == msa_path / "a3m" / "paired"
-    alignments = load_alignments(completed)
-    assert alignments.paired is not None
-    assert alignments.paired.letters.shape == (2, len(seq_a) + len(seq_b))
-    # Higher-identity hit A1 (not A2) should be chosen for species 100.
-    paired_lines = Path(completed.paired_a3m).read_text().splitlines()
-    assert paired_lines[2] == ">taxid_100"
-    assert paired_lines[3] == seq_a + seq_b
-
+    assert completed.paired_a3m.parent == search.cache_dir / "paired"
+    assert load_alignments(completed).paired.letters.shape == (2, len(seq_a) + len(seq_b))
     cache = MSASearch(cache_dir=search.cache_dir, pair=True)
     assert cache.complete(target) == completed
     assert search.complete(completed) == completed
 
-    # Updating a cached unpaired hit must invalidate the corresponding paired file.
-    first = Path(completed.chains[0].a3m)
-    first.write_text(f">query\n{seq_a}\n>1|UniRef90_A1/1-60\n{seq_a}\n")
-    renumbered = search.complete(target)
-    assert renumbered.paired_a3m != completed.paired_a3m
-    assert Path(renumbered.paired_a3m).read_text().splitlines() == paired_lines
 
-    first.write_text(f">query\n{seq_a}\n")
+@pytest.fixture
+def supplied(tmp_path):
+    first = tmp_path / "first.a3m"
+    first.write_text(">query\nACD\n>UniRef90_A2\nA--\n>UniRef90_A1\nAC-\n>UniRef90_ONLY_A\nACD\n")
+    second = tmp_path / "second.a3m"
+    second.write_text(">query\nGHT\n>UniRef90_B1\nG-T\n")
+    return Complex([Protein("ACD", a3m=first), Protein("GHT", a3m=second)])
+
+
+def test_pairing_maps_distinct_ids_to_one_species_and_selects_the_best_hits(taxonomy, supplied):
+    search = MSASearch(msa_path=taxonomy, pair=True)
+    completed = search.complete(supplied)
+    # A2 comes first, A1 matches better, and ONLY_A lacks a partner.
+    assert completed.paired_a3m.read_text().splitlines() == [
+        ">query",
+        "ACDGHT",
+        ">taxid_100",
+        "AC-G-T",
+    ]
+
+
+def test_paired_cache_tracks_content_and_can_replay_without_taxonomy(taxonomy, supplied):
+    search = MSASearch(msa_path=taxonomy, pair=True)
+    cached = MSASearch(cache_dir=search.cache_dir, pair=True)
+    initial = search.complete(supplied)
+    first = supplied.chains[0].a3m
+    first.write_text(">query\nACD\n>1|UniRef90_A1/1-3\nAC-\n")
+    renumbered = search.complete(supplied)
+    assert renumbered.paired_a3m != initial.paired_a3m
+    assert renumbered.paired_a3m.read_bytes() == initial.paired_a3m.read_bytes()
+
+    first.write_text(">query\nACD\n>unknown\nAC-\n>missing\nA--\n")
     with pytest.raises(FileNotFoundError):
-        cache.complete(target)
-    updated = search.complete(target)
-    assert updated.paired_a3m != completed.paired_a3m
-    assert len(Path(updated.paired_a3m).read_text().splitlines()) == 2
+        cached.complete(supplied)
+    updated = search.complete(supplied)
+    assert updated.paired_a3m.read_text().splitlines() == [">query", "ACDGHT"]
 
-    tax = msa_path / "taxonomy_all.npz"
-    tax.write_bytes(b"")
-    # A cache hit works with the taxonomy offline, while a fresh pairing needs a valid table.
-    assert search.complete(target) == updated
-    broken = MSASearch(msa_path=msa_path, cache_dir=tmp_path / "new", pair=True)
+    (taxonomy / "taxonomy_all.npz").write_bytes(b"")
+    assert search.complete(supplied) == updated
+    fresh = MSASearch(msa_path=taxonomy, cache_dir=taxonomy / "new", pair=True)
     with pytest.raises(ValueError, match="taxonomy"):
-        broken.complete(Complex(completed.chains))
-    assert not list((broken.cache_dir / "paired").glob("*.a3m"))
+        fresh.complete(supplied)
+    assert not list(fresh.cache_dir.rglob("*.a3m"))
+
+
+@pytest.mark.parametrize("value", [b"broken", b"4", b"1,broken", b""])
+def test_invalid_taxonomy_record_does_not_publish_a_cache(taxonomy, supplied, value):
+    import lmdb
+
+    with (
+        lmdb.open(str(taxonomy / "taxonomy.mdb"), subdir=False) as env,
+        env.begin(write=True) as txn,
+    ):
+        txn.put(b"UniRef100_B1", value)
+    search = MSASearch(msa_path=taxonomy, pair=True)
+    with pytest.raises(ValueError, match="taxonomy"):
+        search.complete(supplied)
+    assert not list(search.cache_dir.rglob("*.a3m"))

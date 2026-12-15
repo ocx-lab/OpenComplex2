@@ -17,32 +17,19 @@ import numpy as np
 
 
 def _resolve_hmmer_binary(program: str) -> str:
-    """Prefer a native executable on PATH, then look in the active Python installation."""
+    """Honor PATH first, including user wrappers, then check the active Python installation."""
     found = shutil.which(program) or shutil.which(program, path=str(Path(sys.executable).parent))
     if found:
-        # The pip entry point extracts a fresh temporary binary on every invocation.
-        try:
-            with open(found, "rb") as stream:
-                if b"from hmmer import" not in stream.read(256):
-                    return found
-        except OSError:
-            return found  # Execute-only files are valid, too.
+        return found
 
     try:
         import hmmer
-    except ImportError:
-        hmmer = None
-    if hmmer is not None:
-        directory = getattr(hmmer, "BIN_DIR", None)
-        if directory and (binary := shutil.which(program, path=directory)):
-            return binary
-        if hasattr(hmmer, "path") and hasattr(hmmer, program):
-            return str(hmmer.path(getattr(hmmer, program)))
-    if found:
-        return found
-    raise FileNotFoundError(
-        f"HMMER executable {program!r} not found. Install the 'hmmer' package or add HMMER to PATH."
-    )
+    except ImportError as exc:
+        raise FileNotFoundError(
+            f"HMMER executable {program!r} not found. "
+            "Install the 'hmmer' package or add HMMER to PATH."
+        ) from exc
+    return str(hmmer.path(getattr(hmmer, program)))
 
 
 def _stockholm_fragments(path: Path) -> Iterator[tuple[str, str]]:
@@ -160,6 +147,8 @@ def _run_hmmer_search(
     max_hits: int,
 ) -> list[tuple[str, str]]:
     """Search one FASTA database and return ordered (hit identifier, A3M row) pairs."""
+    # Keep this per-query, per-database stream stable when rebuilding cached A3Ms.
+    # The same stream selects the search seed and later subsamples the hits.
     seq_hash = hashlib.md5(query.encode("ascii"), usedforsecurity=False).hexdigest()
     db_hash = hashlib.md5(f"{seq_hash}/{db_name}".encode("ascii"), usedforsecurity=False)
     rng = random.Random(int(db_hash.hexdigest()[-4:], 16) % 9973)
@@ -195,8 +184,14 @@ def _run_hmmer_search(
             str(fasta),
             str(db_path.absolute()),
         ]
+        # The Python launcher may extract a temporary executable. Clean it up with the search.
         proc = subprocess.run(
-            command, capture_output=True, text=True, errors="replace", check=False
+            command,
+            env={**os.environ, "TMPDIR": os.path.abspath(tmpdir)},
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
         )
         if proc.returncode:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"

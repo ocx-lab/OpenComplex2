@@ -9,7 +9,7 @@ from pathlib import Path
 import torch.distributed as dist
 
 from .inputs import DNA, RNA, Complex, Ligand, Protein, load_chains
-from .model import DEFAULT_CHECKPOINT, load_model
+from .model import DEFAULT_CHECKPOINT, check_model_inputs, load_model
 from .msa import DEFAULT_CACHE_SUBDIR, MSASearch
 from .options import (
     DEFAULT_COMPILE,
@@ -82,7 +82,10 @@ def _parser() -> argparse.ArgumentParser:
     msa.add_argument(
         "--msa-pair",
         action="store_true",
-        help="Resolve species-paired hits with --msa-enabled or --msa-cache-dir.",
+        help=(
+            "Resolve species-paired hits with --msa-enabled or --msa-cache-dir. "
+            "Building a new pairing requires your own taxonomy files."
+        ),
     )
 
     sampling = parser.add_argument_group("sampling")
@@ -152,7 +155,7 @@ def _parser() -> argparse.ArgumentParser:
         default=Path("outputs"),
         help="Output directory. Existing mmCIF files are replaced.",
     )
-    runtime.add_argument("--prefix", default="sample", help="mmCIF filename prefix.")
+    runtime.add_argument("--prefix", default="sample", help="mmCIF filename prefix without a path.")
     return parser
 
 
@@ -171,6 +174,8 @@ def _target(args: argparse.Namespace) -> Complex:
 
 
 def _run(args: argparse.Namespace) -> None:
+    if Path(args.prefix).name != args.prefix or "\\" in args.prefix:
+        raise ValueError("--prefix must be a filename prefix. Use --out-dir for the directory.")
     target = _target(args)
     options = InferenceOptions(
         step_stride=args.step_stride,
@@ -188,6 +193,8 @@ def _run(args: argparse.Namespace) -> None:
     if args.msa_pair and not (args.msa_enabled or args.msa_cache_dir):
         raise ValueError("--msa-pair requires --msa-enabled or --msa-cache-dir.")
     if args.msa_enabled or args.msa_cache_dir:
+        # Search may launch tools and write files before the process group starts.
+        check_model_inputs(args.ckpt, device=args.device, sp_size=args.sp_size)
         search = MSASearch(
             msa_path=args.msa_path if args.msa_enabled else None,
             cache_dir=args.msa_cache_dir,
@@ -200,7 +207,7 @@ def _run(args: argparse.Namespace) -> None:
     for result in model.sample(
         target, num_samples=args.num_samples, seed=args.seed, spread=args.spread, options=options
     ):
-        if not model.is_master:
+        if result is None:
             continue
         index = result.sample_index
         path = result.save_mmcif(args.out_dir / f"{args.prefix}_{index:04d}.cif", overwrite=True)

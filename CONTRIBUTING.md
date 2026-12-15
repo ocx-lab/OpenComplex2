@@ -10,11 +10,13 @@ pull requests.
 
 From a checkout, activate a virtual environment with a suitable PyTorch build.
 The `ligands` extra enables RDKit tests. The `msa` extra runs HMMER on small,
-synthetic FASTA databases and checks species pairing. CI also installs Gemmi
-to read the exported structures independently.
+synthetic FASTA databases and checks species pairing. The `dev` extra includes
+Gemmi for an independent check of exported structures. CI runs these checks
+with Python 3.11 and PyTorch 2.10.0 on CPU.
 
 ```sh
 python -m pip install -e '.[dev,ligands,msa]'
+export OMP_NUM_THREADS=1
 ruff format --check .
 ruff check .
 python -m pytest -q
@@ -24,6 +26,9 @@ The tests run offline without a checkpoint. They cover input handling, local
 alignments, tensor layout, attention, noise generation, reconstruction and the
 Python and CLI interfaces. Include a focused regression test for each behavior
 change. Document user-visible changes in the [inference guide](docs/inference.md).
+
+The [Apache License 2.0](LICENSE) covers the code in this repository.
+Model weights and external databases are distributed separately.
 
 ## Check a local checkpoint
 

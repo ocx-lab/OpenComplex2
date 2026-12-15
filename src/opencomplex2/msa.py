@@ -82,6 +82,7 @@ class MSASearch:
     With only cache_dir, a missing file raises FileNotFoundError. Pass msa_path
     to search local FASTA databases on a miss. The cache defaults to msa_path/a3m.
     Set pair=True to also resolve species-paired hits for multi-entity inputs.
+    Building a new pairing requires your own taxonomy.mdb and taxonomy_all.npz.
     """
 
     def __init__(

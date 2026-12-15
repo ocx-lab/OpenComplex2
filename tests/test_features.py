@@ -94,7 +94,10 @@ def test_modified_residue_and_backbone_compression_preserve_cyclic_endpoints():
     assert feats["n_tokens"] == 12  # A, CD, eight MSE atoms, FG, H
     assert feats["chains"][0].cyclic and len(feats["chains"][0].residues) == 7
     assert feats["single_atom"].tolist() == [False] * 2 + [True] * 8 + [False] * 2
-    assert [atom[3] for atom in feats["asu_atoms"][0] if atom[0] == 4] == [
+    sites = feats["asu_atoms"][0]
+    # The frame begins with CA, but the exported residue begins with N.
+    assert [site.atom_name for site in sites if site.res_id == 1] == ["N", "CA", "C", "O", "CB"]
+    assert [site.atom_name for site in sites if site.res_id == 4] == [
         "N",
         "CA",
         "C",
@@ -133,5 +136,5 @@ def test_ligand_copies_share_atom_order_but_have_distinct_entity_ids():
     feats = features(Complex([Ligand(smiles="CCO", copies=2)]))
     assert feats["entity_id"].tolist() == [0, 0, 0, 1, 1, 1]
     for chain in feats["asu_atoms"]:
-        assert [atom[3] for atom in chain] == ["C", "C1", "O"]
+        assert [site.atom_name for site in chain] == ["C", "C1", "O"]
     assert feats["bonds"][0, 1] == feats["bonds"][1, 0] == 1

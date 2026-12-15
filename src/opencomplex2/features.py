@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field
-from typing import TypeAlias
+from typing import NamedTuple, TypeAlias
 
 import numpy as np
 import torch
@@ -41,6 +41,23 @@ class ChainInfo:
     kind: str
     residues: tuple[str, ...]
     cyclic: bool
+
+
+class AtomSite(NamedTuple):
+    """Map one asymmetric-unit atom to a solver coordinate in every symmetry copy.
+
+    The first two fields determine export order. Residue numbers start at one
+    per chain and atom order starts at zero per residue. The token and slot
+    are zero-based indices into the solver's dense coordinates.
+    """
+
+    res_id: int
+    order: int
+    res_name: str
+    atom_name: str
+    element: str
+    token: int
+    slot: int
 
 
 @dataclass
@@ -199,12 +216,16 @@ def _compress(intervals: list[_Interval], budget: int) -> list[_Interval]:
 def _pack_atoms(
     graph: _Graph, motifs: list[_Interval], grid: PairGrid, device: torch.device
 ) -> dict:
-    """Map the model's 134 sparse slots to the solver's 32 dense slots per motif."""
+    """Map between the model's 134 sparse slots and the solver's 32 dense slots per motif.
+
+    atom_indices[motif, dense_slot] holds a sparse slot index or -1 for padding.
+    sparse_exists and dense_exists mark occupied slots as 1 in the two layouts.
+    """
     n_tokens = len(motifs)
     sparse_exists = torch.zeros((n_tokens, NUM_SLOTS), dtype=torch.float32)
     atom_indices = torch.full((n_tokens, DENSE_ATOMS), -1, dtype=torch.long)
     token_to_motif: list[tuple[int, int]] = [(-1, 0)] * len(graph.tokens)
-    asu_atoms = [[] for _ in graph.chains]
+    asu_atoms: list[list[AtomSite]] = [[] for _ in graph.chains]
     intra_bonds = []
     for motif, (start, end, max_size) in enumerate(motifs):
         stride = DENSE_ATOMS // max_size
@@ -218,7 +239,7 @@ def _pack_atoms(
                 atom_indices[motif, dense] = sparse
                 sparse_exists[motif, sparse] = 1.0
                 asu_atoms[token.chain_idx].append(
-                    (token.res_idx, order, token.res_name, name, element, motif, dense)
+                    AtomSite(token.res_idx, order, token.res_name, name, element, motif, dense)
                 )
             local_bonds.update((dense_base + u, dense_base + v) for u, v in token.intra_bonds)
         if start < end:
@@ -261,10 +282,12 @@ def prepare_features(
     smiles_rng: random.Random,
     mesh,
 ) -> dict:
-    """Build one sample. Each motif supplies up to two residue positions to the network.
+    """Build one sample. Each compressed motif is one network token.
 
-    MSA tensors have shape [row, motif, position]. A missing second position is zero.
-    unpaired_mask[i, j] allows attention between positions in the same MSA group.
+    tau[motif, position] and MSA tracks [row, motif, position] have two positions
+    per motif, with zero padding for an absent second position. On each rank,
+    unpaired_mask[local row, global column] is true for motifs in the same MSA group.
+    An achiral_mask value of 1 keeps only distances for that reference motif.
     """
     graph = _tokenize(target, alignments, smiles_rng)
     paired, unpaired, group_ids = sample_alignments(alignments)

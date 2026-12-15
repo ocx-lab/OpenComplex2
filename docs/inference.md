@@ -100,9 +100,11 @@ The default search cache is `<msa_path>/a3m`. Each chain uses
 query after mapping modifications to letters. Cache-only misses raise
 `FileNotFoundError`. Passing `--msa-path` alone leaves search disabled.
 
-Install `python -m pip install '.[msa]'` or put native HMMER executables on
-`PATH`. Supply at least one of the following FASTA files per missing chain type
-in `msa_path`. OC2 combines results in the order listed.
+Install `python -m pip install '.[msa]'` or put HMMER executables on `PATH`.
+OC2 uses the first matching executable on `PATH`, including custom scripts,
+before checking the active Python installation. Supply at least one FASTA
+file per missing chain type in `msa_path`. Use the filenames below or create
+links with these names. OC2 combines results in the order listed.
 
 | Type | Tool | FASTA filenames |
 | --- | --- | --- |
@@ -123,6 +125,10 @@ alignments before starting the process group.
 ### Optional species pairing
 
 By default, supply `paired_a3m` yourself or leave the paired channel query-only.
+Neither option needs taxonomy data. For automatic pairing, you must provide
+your own compatible taxonomy files. OC2 does not distribute or download them.
+The `msa` extra installs software only.
+
 Set `pair=True` on `MSASearch` or add `--msa-pair` to resolve a missing paired file
 for two or more protein or RNA entities. A supplied paired file always wins.
 The paired cache key includes the ordered entity types, queries and unpaired
@@ -138,11 +144,15 @@ of these files in `msa_path`.
 * `taxonomy_all.npz` contains the integer array `results` indexed by taxonomy ID,
   with species IDs in zero-based column 7. Zero denotes an unknown species.
 
-The best matching hit per entity and species is retained. A paired row needs
-hits from at least two entities. Gaps fill missing partners.
+Use matching versions of the two files. Missing keys and unknown species
+are skipped. Malformed IDs or IDs outside the table stop pairing before a
+paired cache file is written. The best matching hit per entity and species
+is retained. A paired row needs hits from at least two entities. Gaps fill
+missing partners.
 
 ## Sampling and reproducibility
 
+In a single process or on rank zero,
 `model.predict(target, *, seed=42, sample_index=0, spread="low", options=None)`
 returns one `Prediction`. `model.sample(target, *, num_samples=1, seed=42,
 spread="low", options=None)` returns an iterator starting at index zero.
@@ -160,11 +170,10 @@ Mix presets or codes with commas. Python also accepts integers and ordered seque
 With `spread="idp"`, indices 0, 1, 2 and 3 use 37, 41, 45 and 37. Pass the original
 spread and options when recomputing, even if only one structure is needed.
 
-Index zero uses the original single-file predictor's sampling stream. For each
-later index, OC2 derives an independent stream from NumPy's
-`SeedSequence([seed, sample_index])`. Those samples may differ from subsequent
-outputs of the original script. Changing the sample count, stopping early or
-consuming random numbers between calls does not shift the remaining samples.
+Index zero uses the request seed and accounts for CPU parameter initialization.
+For each later index, OC2 derives an independent stream from NumPy's
+`SeedSequence([seed, sample_index])`. Changing the sample count, stopping early
+or consuming random numbers between calls does not shift the remaining samples.
 Use the model sequentially. Overlapping calls in different threads are unsupported.
 
 ## Control computation and memory
@@ -201,9 +210,11 @@ torchrun --nproc-per-node=4 -m opencomplex2 --sp-size 2 --ckpt oc2_params.pt \
 ```
 
 In a Python script launched by torchrun, pass `sp_size=2` to `load_model` for this
-grid. Each rank supplies identical inputs, seed and options, advances every step
-and stops together. Use results only when `model.is_master` is true. Other ranks
-receive `None`. If your script starts a process group through OC2, call
+grid. In multi-process CUDA runs, `LOCAL_RANK` takes precedence over a device
+index and sets the process's current CUDA device. Each rank supplies identical
+inputs, seed and options, advances every step and stops together. Rank zero
+receives a `Prediction`. On other ranks `predict` returns `None` and `sample`
+yields `None` at each step. If your script starts a process group through OC2, call
 `torch.distributed.destroy_process_group()` on every rank after the last request.
 The CLI handles cleanup. Changing the grid changes how noise is generated and
 can change the ensemble.
@@ -225,7 +236,8 @@ already exists, unless you pass `overwrite=True`.
 
 The CLI writes a separate mmCIF file for each sample and replaces files with
 the same names. The first two default paths are `outputs/sample_0000.cif` and
-`outputs/sample_0001.cif`. Use `--out-dir` and `--prefix` to change them.
+`outputs/sample_0001.cif`. Use `--out-dir` for the directory and `--prefix`
+for the filename prefix. The prefix cannot contain path separators.
 
 Coordinates in the file have three decimal places. The value of
 `_atom_site.B_iso_or_equiv` is always 1.00 and conveys no confidence score.

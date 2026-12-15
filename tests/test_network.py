@@ -24,7 +24,34 @@ def test_checkpoint_layout_without_allocating_weights():
     assert [block.use_msa for block in model.blocks] == [True] * 8 + [False] * 24
 
 
-def test_attention_tiles_keep_all_pivots_and_the_residual():
+def test_attention_adds_the_weighted_sum_of_both_paths_to_the_residual():
+    # With scalar identity projections the key and value for pivot j both
+    # reduce to y[i, j] + y[j, k]. Compute each pair independently.
+    y = torch.tensor([[0.0, 1.0, 2.0], [2.0, 0.0, -1.0], [1.0, 3.0, 0.0]])
+    residual = torch.full_like(y, 4.0)
+    expected = residual.clone()
+    for i in range(3):
+        for k in range(3):
+            paths = y[i, :] + y[:, k]
+            weights = torch.softmax(0.5 * y[i, k] * paths, dim=0)
+            expected[i, k] += torch.dot(weights, paths)
+
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        attention = PivotalAttention(c_z=1, head_dim=1)
+        for weight in attention.parameters():
+            weight.fill_(1.0)
+        attention(
+            y.unsqueeze(-1),
+            PairGrid(3, torch.device("cpu")),
+            attn_fn=pivotal_attention_chunk,
+            chunk_size=None,
+            online_qkv=False,
+            out=residual.unsqueeze(-1),
+        )
+    torch.testing.assert_close(residual, expected)
+
+
+def test_attention_tiles_match_dense_attention():
     # A short final chunk on both axes must still attend to all five pivots.
     with torch.random.fork_rng(devices=[]), torch.no_grad():
         torch.default_generator.manual_seed(12)

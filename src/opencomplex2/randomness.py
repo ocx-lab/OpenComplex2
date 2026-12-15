@@ -16,8 +16,8 @@ from torch import nn
 def _after_initialization(seed: int, draws: tuple[tuple[str, int], ...]) -> torch.Tensor:
     """Advance a private CPU generator as if OC2 had just been constructed.
 
-    The original run seeds before constructing the network. Strictly loading the
-    checkpoint replaces all parameters, but those initial CPU draws still count.
+    Index zero includes the CPU draws used to initialize the network, even
+    though loading the checkpoint replaces all parameters.
     Use one scratch buffer and cache only the resulting generator state.
     """
     rng = torch.Generator(device="cpu").manual_seed(seed)
@@ -70,7 +70,7 @@ def sample_randomness(
 ) -> Iterator[random.Random]:
     """Seed feature choices identically across ranks and noise separately per tile.
 
-    Index zero follows the original command, including CPU parameter initialization.
+    Index zero accounts for CPU parameter initialization.
     Later indices start independent streams, without replaying earlier computations.
     """
     with preserve_randomness(device):

@@ -90,6 +90,10 @@ def _quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
     ).view(*q.shape[:-1], 3, 3)
 
 
+class _NaNLoss(FloatingPointError):
+    """The loss for this start is undefined. Other starts can still converge."""
+
+
 def _solve_single_start(
     target_xyzd: torch.Tensor,
     exists_mask: torch.Tensor,
@@ -188,7 +192,7 @@ def _solve_single_start(
             if grid.mesh is not None:
                 dist.all_reduce(loss.detach())
             if torch.isnan(loss):
-                raise ValueError("Solver NaN loss")
+                raise _NaNLoss("Solver NaN loss")
             loss.backward()
             if grid.mesh is not None:
                 dist.all_reduce(base_coords.grad)
@@ -303,8 +307,7 @@ def _solve(dense_xyzd: torch.Tensor, feats: dict) -> tuple[torch.Tensor, float, 
                     offset,
                     feats["grid"],
                 )
-            except Exception as exc:
-                # A failed start can still be followed by a successful fit.
+            except _NaNLoss as exc:
                 last_error = exc
                 continue
             if best is None or loss < best[1]:
@@ -315,8 +318,6 @@ def _solve(dense_xyzd: torch.Tensor, feats: dict) -> tuple[torch.Tensor, float, 
         torch.set_float32_matmul_precision(previous_precision)
 
     if best is None:
-        if isinstance(last_error, torch.OutOfMemoryError):
-            raise last_error
         raise RuntimeError("All structure solver starts failed") from last_error
     return best
 

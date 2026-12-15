@@ -1,6 +1,7 @@
 """Check reconstruction, atom correspondence and mmCIF output."""
 
 import json
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -8,7 +9,7 @@ import torch
 
 from opencomplex2 import solver
 from opencomplex2.constants import DENSE_ATOMS, GEOM_DIM
-from opencomplex2.features import ChainInfo
+from opencomplex2.features import AtomSite, ChainInfo
 from opencomplex2.parallel import PairGrid
 from opencomplex2.prediction import Atom, Prediction
 
@@ -28,11 +29,11 @@ def _features():
         "entity_id": torch.zeros(2, dtype=torch.long),
         "asu_atoms": [
             [
-                (1, 0, "GLY", "N", "N", 0, 2),
-                (2, 1, "MSE", "CA", "C", 0, 0),
-                (3, 2, "ALA", "C", "C", 1, 1),
+                AtomSite(1, 0, "GLY", "N", "N", 0, 2),
+                AtomSite(2, 1, "MSE", "CA", "C", 0, 0),
+                AtomSite(3, 2, "ALA", "C", "C", 1, 1),
             ],
-            [(1, 0, "UNL", "CL1", "CL", 1, 0)],
+            [AtomSite(1, 0, "UNL", "CL1", "CL", 1, 0)],
         ],
         "chains": [
             ChainInfo(1, "protein", ("GLY", "MSE", "ALA"), True),
@@ -135,7 +136,9 @@ def test_assign_copies_before_export(monkeypatch):
 
 def test_solver_gradients_and_single_chain_radius():
     feats = _features()
-    feats["asu_atoms"] = [[(1, 1, "MSE", "CA", "C", 0, 0), (2, 1, "GLY", "CA", "C", 1, 0)]]
+    feats["asu_atoms"] = [
+        [AtomSite(1, 1, "MSE", "CA", "C", 0, 0), AtomSite(2, 1, "GLY", "CA", "C", 1, 0)]
+    ]
     feats["chains"] = [ChainInfo(1, "protein", ("MSE", "GLY"), False)]
     precision = torch.get_float32_matmul_precision()
     with torch.random.fork_rng(devices=[]), torch.no_grad():
@@ -164,34 +167,47 @@ def test_converged_start_skips_remaining_random_draws(monkeypatch):
     assert np.all(result.coordinates == 5)
 
 
-def test_failed_starts_restore_precision_and_preserve_cause(monkeypatch):
-    offsets = []
-
-    def fail(*args):
-        offsets.append(args[-2])
-        raise ValueError("failed trial")
-
-    monkeypatch.setattr(solver, "_solve_single_start", fail)
+def test_nan_starts_restore_precision_and_preserve_cause(monkeypatch):
+    feats = _features()
+    feats["achiral_mask"][0] = torch.nan
+    trial = Mock(wraps=solver._solve_single_start)
+    monkeypatch.setattr(solver, "_solve_single_start", trial)
     previous = torch.get_float32_matmul_precision()
     try:
         torch.set_float32_matmul_precision("high")
-        with pytest.raises(RuntimeError, match="All structure solver starts") as caught:
-            _reconstruct(_features())
-        assert str(caught.value.__cause__) == "failed trial"
+        with (
+            torch.random.fork_rng(devices=[]),
+            pytest.raises(RuntimeError, match="All structure solver starts") as caught,
+        ):
+            _reconstruct(feats)
+        assert "NaN" in str(caught.value.__cause__)
         assert torch.get_float32_matmul_precision() == "high"
-        assert offsets == [0, 5, 10]
+        assert trial.call_count == 3
     finally:
         torch.set_float32_matmul_precision(previous)
 
 
-def test_solver_propagates_memory_failure(monkeypatch):
-    def fail(*args):
-        raise torch.OutOfMemoryError("simulation")
-
-    monkeypatch.setattr(solver, "_solve_single_start", fail)
+@pytest.mark.parametrize(
+    ("error", "failed_index"),
+    [
+        (torch.OutOfMemoryError("allocation failed"), 0),
+        (torch.OutOfMemoryError("allocation failed"), 1),
+        (RuntimeError("collective failed"), 1),
+        (ValueError("invalid shape"), 0),
+        (AssertionError("invalid state"), 1),
+    ],
+)
+def test_fatal_error_stops_solver_even_with_other_valid_starts(monkeypatch, error, failed_index):
+    valid = torch.zeros((2, 1, DENSE_ATOMS, 3)), 0.1
+    outcomes = [valid, valid, valid]
+    outcomes[failed_index] = error
+    trial = Mock(side_effect=outcomes)
+    monkeypatch.setattr(solver, "_solve_single_start", trial)
     previous = torch.get_float32_matmul_precision()
-    with pytest.raises(torch.OutOfMemoryError, match="simulation"):
+    with pytest.raises(type(error)) as caught:
         _reconstruct(_features())
+    assert caught.value is error
+    assert trial.call_count == failed_index + 1
     assert torch.get_float32_matmul_precision() == previous
 
 

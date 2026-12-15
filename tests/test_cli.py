@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
 
 import opencomplex2 as oc2
 from opencomplex2 import cli
@@ -53,10 +54,32 @@ def test_defaults_and_overwrite(loader, capsys):
         num_samples=1,
         seed=42,
         spread="low",
-        options=oc2.InferenceOptions(),
+        options=oc2.InferenceOptions(
+            step_stride=500,
+            self_cond_iters=5,
+            compress_target=None,
+            chunk_size=None,
+            online_qkv=False,
+        ),
     )
     assert destination.read_text() == prediction.mmcif
     assert "ca_rg=1.25A" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("prefix", ["../previous", r"..\previous", "absolute"])
+def test_prefix_cannot_redirect_output(loader, tmp_path, capsys, prefix):
+    destination = tmp_path / "previous_0000.cif"
+    destination.write_text("keep")
+    if prefix == "absolute":
+        prefix = str(tmp_path / "previous")
+    loader.return_value.sample.return_value = iter([_prediction(0, 30)])
+
+    with pytest.raises(SystemExit) as error:
+        cli.main(["--protein", "G", "--prefix", prefix, "--out-dir", "outputs"])
+    assert error.value.code != 0
+    assert "--prefix" in capsys.readouterr().err
+    assert destination.read_text() == "keep"
+    loader.assert_not_called()
 
 
 def test_json_first_then_flags_grouped_by_chain_type(loader):
@@ -167,18 +190,19 @@ def test_cli_msa_path_and_enabled_flags(loader, tmp_path, monkeypatch):
     msa_path = tmp_path / "msa_db"
     msa_path.mkdir()
     (msa_path / "sbfd_hits.fasta").write_text(f">HIT1\n{seq}\n")
+    Path("weights.pt").touch()
+    request = ["--protein", seq, "--device", "cpu", "--ckpt", "weights.pt"]
 
-    # Without --msa-enabled, --msa-path alone does not run HMMER search.
-    cli.main(["--protein", seq, "--msa-path", str(msa_path)])
+    cli.main([*request, "--msa-path", str(msa_path)])
     assert loader.return_value.sample.call_args.args[0].chains[0].a3m is None
+    run.assert_not_called()
 
-    # --msa-enabled with --msa-path runs search and writes directly to <msa-path>/a3m.
-    cli.main(["--protein", seq, "--msa-enabled", "--msa-path", str(msa_path)])
+    cli.main([*request, "--msa-enabled", "--msa-path", str(msa_path)])
     target = loader.return_value.sample.call_args.args[0]
     a3m_path = target.chains[0].a3m
     assert a3m_path is not None and Path(a3m_path).is_file()
     assert Path(a3m_path).parent == msa_path / "a3m" / "protein"
-    cli.main(["--protein", seq, "--msa-cache-dir", str(msa_path / "a3m")])
+    cli.main([*request, "--msa-cache-dir", str(msa_path / "a3m")])
     assert loader.return_value.sample.call_args.args[0] == target
     run.assert_called_once()
 
@@ -191,11 +215,43 @@ def test_cli_msa_enabled_without_path_fails_before_model_loading(loader, capsys)
     loader.assert_not_called()
 
 
-def test_parallel_msa_error_precedes_group_initialization(loader, tmp_path, capsys):
-    with pytest.raises(SystemExit):
+@pytest.mark.parametrize(
+    ("checkpoint", "device", "width", "detail"),
+    [
+        ("missing.pt", "cpu", "1", "missing.pt"),
+        ("weights.pt", "cpu", "0", "sp_size"),
+        ("weights.pt", "cpu", "2", "4 processes"),
+        ("weights.pt", "meta", "1", "CPU or CUDA"),
+        ("weights.pt", "cuda:1", "1", "cuda:1"),
+    ],
+)
+def test_invalid_runtime_never_starts_search(
+    loader, monkeypatch, capsys, checkpoint, device, width, detail
+):
+    Path("weights.pt").touch()
+    Path("sbfd_hits.fasta").touch()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    run = Mock(return_value=[("hit", "AG")])
+    monkeypatch.setattr("opencomplex2.msa._run_hmmer_search", run)
+    with pytest.raises(SystemExit) as error:
         cli.main(
-            ["--protein", "AG", "--sp-size", "2", "--msa-enabled", "--msa-path", str(tmp_path)]
+            split(
+                f"--protein AG --msa-enabled --msa-path . --device {device} "
+                f"--ckpt {checkpoint} --sp-size {width}"
+            )
         )
+    assert error.value.code != 0
+    assert detail in capsys.readouterr().err
+    run.assert_not_called()
+    loader.assert_not_called()
+    assert not Path("a3m").exists()
+
+
+def test_missing_database_precedes_model_loading(loader, capsys):
+    Path("weights.pt").touch()
+    with pytest.raises(SystemExit):
+        cli.main(split("--protein AG --device cpu --ckpt weights.pt --msa-enabled --msa-path ."))
     assert "No protein sequence databases" in capsys.readouterr().err
     loader.assert_not_called()
 

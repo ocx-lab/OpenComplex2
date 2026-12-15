@@ -1,9 +1,16 @@
 """Run from the repository root with a local oc2_params.pt."""
 
+from pathlib import Path
+
 import opencomplex2 as oc2
+
+output = Path("prediction.cif")
+if output.exists():
+    raise SystemExit(f"{output} already exists. Move it or choose a different output path.")
 
 model = oc2.load_model("oc2_params.pt")
 protein = oc2.Protein("ACDEFGHIK", a3m="examples/protein.a3m")
 result = model.predict(protein)
-result.save_mmcif("prediction.cif")
-print(result.summary())
+if result is not None:
+    result.save_mmcif(output)
+    print(result.summary())

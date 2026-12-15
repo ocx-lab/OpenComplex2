@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "opencomplex2"
 version = "0.1.0.dev0"
 description = "OpenComplex2 structure prediction and ensemble sampling"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "filelock>=3.13",
@@ -20,7 +22,7 @@ dependencies = [
 [project.optional-dependencies]
 msa = ["hmmer>=3.4.0.2", "lmdb>=2.2.0"]
 ligands = ["rdkit"]
-dev = ["pytest>=8", "ruff>=0.11"]
+dev = ["gemmi", "pytest>=8", "ruff>=0.11"]
 
 [project.scripts]
 oc2 = "opencomplex2.cli:main"

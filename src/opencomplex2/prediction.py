@@ -11,7 +11,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .chemistry import RES_TO_ID
-from .features import ChainInfo
+from .features import AtomSite, ChainInfo
 from .mmcif import chain_id, mmcif_lines
 
 
@@ -107,9 +107,9 @@ class Prediction:
 
 def export_atoms(
     dense: NDArray[np.float32],
-    asu_atoms: list[list[tuple[int, int, str, str, str, int, int]]],
+    asu_atoms: list[list[AtomSite]],
 ) -> tuple[tuple[Atom, ...], NDArray[np.float32]]:
-    """Gather [token, symmetry copy, slot, xyz] into compact rows in output order.
+    """Gather [token, symmetry copy, dense slot, xyz] into [atom, xyz] rows in Å.
 
     The asymmetric unit lists atoms in residue and chemical component order.
     Each global copy gets a fresh set of chain identifiers.
@@ -121,9 +121,11 @@ def export_atoms(
     for copy_index in range(copies):
         for chain_index, chain in enumerate(asu_atoms):
             asym_id = chain_id(copy_index * len(asu_atoms) + chain_index)
-            for res_id, _, res_name, name, element, token, slot in chain:
-                coordinates[len(atoms)] = dense[token, copy_index, slot]
-                hetero = not RES_TO_ID.get(res_name)
-                atoms.append(Atom(asym_id, res_id, res_name, name, element, hetero))
+            for site in chain:
+                coordinates[len(atoms)] = dense[site.token, copy_index, site.slot]
+                hetero = not RES_TO_ID.get(site.res_name)
+                atoms.append(
+                    Atom(asym_id, site.res_id, site.res_name, site.atom_name, site.element, hetero)
+                )
     coordinates.setflags(write=False)
     return tuple(atoms), coordinates

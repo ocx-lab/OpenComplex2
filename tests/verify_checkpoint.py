@@ -45,6 +45,8 @@ def verify(checkpoint: Path, device: str, output: Path) -> None:
     for i in (1, 0):
         direct = model.predict(target, sample_index=i, spread="idp", options=options)
         sample = samples[i]
+        if sample is None or direct is None:
+            raise RuntimeError(f"Missing prediction at index {i}.")
         if sample.sample_index != i or sample.spread != (37, 41)[i]:
             raise RuntimeError(f"Unexpected sample metadata at index {i}.")
         if sample.atoms != direct.atoms or sample.summary() != direct.summary():

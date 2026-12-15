@@ -8,7 +8,7 @@ import torch
 
 from opencomplex2 import DNA, RNA, Atom, Complex, Ligand, Protein
 from opencomplex2.constants import DENSE_ATOMS
-from opencomplex2.features import ChainInfo, prepare_features
+from opencomplex2.features import AtomSite, ChainInfo, prepare_features
 from opencomplex2.mmcif import chain_id, mmcif_lines
 from opencomplex2.msa import load_alignments
 from opencomplex2.prediction import export_atoms
@@ -24,7 +24,7 @@ def test_chain_ids_expand_without_collisions():
 def test_output_chain_ids_match_atom_sites_after_the_first_alphabet():
     # Keep one atom per chain to isolate the mapping from the size of the model.
     dense = np.zeros((65, 1, DENSE_ATOMS, 3), dtype=np.float32)
-    sites = [[(1, 0, "GLY", "N", "N", i, 0)] for i in range(65)]
+    sites = [[AtomSite(1, 0, "GLY", "N", "N", i, 0)] for i in range(65)]
     atoms, coordinates = export_atoms(dense, sites)
     chains = (ChainInfo(1, "protein", ("GLY",), False),) * 65
     text = "".join(mmcif_lines(chains, atoms, coordinates))

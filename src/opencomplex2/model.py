@@ -8,7 +8,6 @@ import random
 from collections.abc import Iterator
 from contextlib import nullcontext
 from pathlib import Path
-from typing import cast
 
 import torch
 import torch.distributed as dist
@@ -32,13 +31,35 @@ from .options import (
     parse_spread,
     positive_int,
 )
-from .parallel import setup_grid
+from .parallel import grid_device, setup_grid
 from .prediction import Prediction
 from .randomness import initialization_draws, preserve_randomness, sample_randomness
 from .solver import reconstruct
 
 DEFAULT_CHECKPOINT = Path(__file__).with_name("oc2_params.pt")
 _Path = str | os.PathLike[str]
+
+
+def check_model_inputs(ckpt: _Path, *, device: str, sp_size: int) -> tuple[Path, torch.device]:
+    """Check the checkpoint, device and launch size before starting expensive work."""
+    positive_int("sp_size", sp_size)
+    path = Path(ckpt).absolute()
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Checkpoint not found at {path}. Supply the local oc2_params.pt path "
+            "to load_model or --ckpt. See the README for the expected SHA-256."
+        )
+    backend = grid_device(torch.device(device), sp_size)
+    if backend.type not in ("cpu", "cuda"):
+        raise ValueError("Use a CPU or CUDA device.")
+    if backend.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "CUDA is unavailable. Use device='cpu', compile=False or --device cpu --no-compile."
+            )
+        if backend.index is not None and backend.index >= torch.cuda.device_count():
+            raise ValueError(f"Device {backend} is unavailable. Check the visible CUDA devices.")
+    return path, backend
 
 
 def load_model(
@@ -53,25 +74,12 @@ def load_model(
     Use torchrun with sp_size ** 2 processes for a square sequence grid.
     With no path, look for oc2_params.pt beside this module. No files are downloaded.
     """
-    positive_int("sp_size", sp_size)
     if not isinstance(compile, bool):
         raise TypeError("compile must be a boolean.")
-    path = Path(ckpt).absolute()
-    if not path.is_file():
-        raise FileNotFoundError(
-            f"Checkpoint not found at {path}. Supply the local oc2_params.pt path "
-            "to load_model or --ckpt. See the README for the expected SHA-256."
-        )
-    backend = torch.device(device)
-    if backend.type not in ("cpu", "cuda"):
-        raise ValueError("Use a CPU or CUDA device.")
-    if backend.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError(
-            "CUDA is unavailable. Use device='cpu', compile=False or --device cpu --no-compile."
-        )
-    backend, mesh = setup_grid(backend, sp_size)
+    path, backend = check_model_inputs(ckpt, device=device, sp_size=sp_size)
     if backend.type == "cuda" and backend.index is None:
         backend = torch.device("cuda", torch.cuda.current_device())
+    mesh = setup_grid(backend, sp_size)
 
     with preserve_randomness(backend), torch.inference_mode(False):
         # assign=True replaces every meta tensor without allocating a second full model.
@@ -93,8 +101,8 @@ def load_model(
 class Model:
     """Reusable predictor for sequential calls. Create it with load_model.
 
-    In a distributed job, every rank advances the same iterator. The return types
-    describe rank zero. Other ranks receive None and must skip result handling.
+    In a distributed job, every rank advances the same iterator. Rank zero
+    receives predictions and the other ranks receive None.
     """
 
     def __init__(
@@ -126,11 +134,11 @@ class Model:
         sample_index: int = 0,
         spread: Spread = DEFAULT_SPREAD,
         options: InferenceOptions | None = None,
-    ) -> Prediction:
+    ) -> Prediction | None:
         """Compute one zero-based sample without generating earlier samples.
 
         Use the same seed, spread and options as the original sample request.
-        The default selects its first structure.
+        The default selects its first structure. Distributed workers return None.
         """
         if type(sample_index) is not int:
             raise TypeError("sample_index must be an integer.")
@@ -147,12 +155,12 @@ class Model:
         seed: int = DEFAULT_SEED,
         spread: Spread = DEFAULT_SPREAD,
         options: InferenceOptions | None = None,
-    ) -> Iterator[Prediction]:
+    ) -> Iterator[Prediction | None]:
         """Yield one structure at a time, cycling spread codes from index zero.
 
         Paths and settings are fixed now. A3Ms are read on the first iteration.
         The sample at each index is independent of the total count and other calls.
-        Advance all ranks together in distributed jobs.
+        Advance all ranks together. Only rank zero receives predictions.
         """
         positive_int("num_samples", num_samples)
         return self._request(target, range(num_samples), seed, spread, options)
@@ -164,7 +172,7 @@ class Model:
         seed: int,
         spread: Spread,
         options: InferenceOptions | None,
-    ) -> Iterator[Prediction]:
+    ) -> Iterator[Prediction | None]:
         # Separate eager validation from the lazy generator below.
         assembly = freeze_target(target)
         plan = SamplingPlan(
@@ -172,7 +180,7 @@ class Model:
         )
         return self._samples(assembly, plan)
 
-    def _samples(self, target: Complex, plan: SamplingPlan) -> Iterator[Prediction]:
+    def _samples(self, target: Complex, plan: SamplingPlan) -> Iterator[Prediction | None]:
         alignments = load_alignments(target)
         for index in plan.indices:
             # Exit all temporary contexts before handing the result to user code.
@@ -194,7 +202,7 @@ class Model:
         plan: SamplingPlan,
         index: int,
         ligand_rng: random.Random,
-    ) -> Prediction:
+    ) -> Prediction | None:
         """Keep all sample-level tensors inside this call, outside the suspended iterator."""
         spread = plan.spread_at(index)
         stage = "feature preparation"
@@ -213,7 +221,7 @@ class Model:
                     self._network, features, spread=spread, options=plan.options
                 )
             stage = "reconstruction"
-            result = reconstruct(
+            return reconstruct(
                 geometry,
                 features,
                 request_seed=plan.seed,
@@ -225,8 +233,6 @@ class Model:
             raise type(exc)(f"Sample {index} failed during {stage}: {exc}") from exc
         except Exception as exc:
             raise RuntimeError(f"Sample {index} failed during {stage}: {exc}") from exc
-        # Workers participate in the solve but never materialize output atoms.
-        return cast(Prediction, result)
 
 
 def _compilation_limits(compiled: bool):
