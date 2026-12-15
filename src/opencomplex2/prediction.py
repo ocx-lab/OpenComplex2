@@ -30,8 +30,10 @@ class Atom(NamedTuple):
 class Metrics:
     """Reconstruction diagnostics.
 
-    symmetry names the selected point group. ca_rg is the single-chain
-    Cα radius of gyration in Å when available.
+    The selected solver start determines solve_loss and the point group
+    family (symmetry). The fraction of counted bonds with lengths in [1, 2] Å
+    is valid_bonds_ratio, or zero if none were counted. For a single chain,
+    ca_rg gives the Cα radius of gyration in Å when available.
     """
 
     solve_loss: float
@@ -58,6 +60,7 @@ class PredictionSummary(TypedDict):
 class Prediction:
     """One sample, numbered from zero within its request.
 
+    The spread code selects a learned embedding for this sample.
     Read-only float32 coordinates have shape [atom, xyz] in Å before rounding.
     Row i describes atoms[i] and corresponds to mmCIF atom site i + 1.
     """

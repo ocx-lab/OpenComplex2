@@ -12,7 +12,7 @@ from opencomplex2.msa import load_alignments
 from opencomplex2.randomness import preserve_randomness
 
 
-def features(target, *, compress_target=None, alignments=None):
+def _prepare(target, *, compress_target=None, alignments=None):
     return prepare_features(
         target,
         alignments=alignments or load_alignments(target),
@@ -35,10 +35,10 @@ def test_entity_columns_and_paired_rna_with_insertions(tmp_path):
     pair = tmp_path / "pair.a3m"
     pair.write_text(">query\nACGU\n>pair\n-CaAU\n")
     target = Complex([Protein("AC", copies=2, a3m=a), DNA("T"), RNA("GU", a3m=b)], paired_a3m=pair)
-    feats = features(target)
-    assert feats["entity_id"].tolist() == [0, 0, 0, 0, 1, 2, 2]
-    assert feats["unpaired_mask"][0].tolist() == [True] * 4 + [False] * 3
-    unpaired, paired = feats["msa_unpaired"], feats["msa_paired"]
+    features = _prepare(target)
+    assert features["entity_id"].tolist() == [0, 0, 0, 0, 1, 2, 2]
+    assert features["unpaired_mask"][0].tolist() == [True] * 4 + [False] * 3
+    unpaired, paired = features["msa_unpaired"], features["msa_paired"]
     assert letters(unpaired["msa"]) == ["ACAC.gu", "AGAG.g-"]
     assert letters(paired["msa"]) == ["ACAC.gu", "-C-C.au"]
     assert unpaired["ins"][0].count_nonzero() == 0
@@ -75,13 +75,13 @@ def test_rows_are_reused_but_sampled_afresh_each_time(tmp_path):
         np.random.seed(17)
         expected = np.random.RandomState(17)
         for _ in range(2):
-            feats = features(target, alignments=alignments)
+            features = _prepare(target, alignments=alignments)
             for key in ["msa_unpaired", "msa_paired"]:
                 selected = expected.permutation(600)[:511]
-                track = feats[key]["msa"]
+                track = features[key]["msa"]
                 assert track.shape == (512, 2, 2)
                 assert track[1:, 1, 0].tolist() == (65 + selected % 20).tolist()
-    refreshed = features(target)
+    refreshed = _prepare(target)
     for key in ["msa_unpaired", "msa_paired"]:
         assert letters(refreshed[key]["msa"]) == ["AG"]
 
@@ -90,11 +90,11 @@ def test_modified_residue_and_backbone_compression_preserve_cyclic_endpoints():
     target = Complex([Protein("ACD[MSE]FGH", cyclic=True)])
     with preserve_randomness(torch.device("cpu")):
         random.seed(3)
-        feats = features(target, compress_target=1)
-    assert feats["n_tokens"] == 12  # A, CD, eight MSE atoms, FG, H
-    assert feats["chains"][0].cyclic and len(feats["chains"][0].residues) == 7
-    assert feats["single_atom"].tolist() == [False] * 2 + [True] * 8 + [False] * 2
-    sites = feats["asu_atoms"][0]
+        features = _prepare(target, compress_target=1)
+    assert features["n_tokens"] == 12  # A, CD, eight MSE atoms, FG, H
+    assert features["chains"][0].cyclic and len(features["chains"][0].residues) == 7
+    assert features["single_atom"].tolist() == [False] * 2 + [True] * 8 + [False] * 2
+    sites = features["asu_atoms"][0]
     # The frame begins with CA, but the exported residue begins with N.
     assert [site.atom_name for site in sites if site.res_id == 1] == ["N", "CA", "C", "O", "CB"]
     assert [site.atom_name for site in sites if site.res_id == 4] == [
@@ -107,34 +107,34 @@ def test_modified_residue_and_backbone_compression_preserve_cyclic_endpoints():
         "SE",
         "CE",
     ]
-    assert (11, 0, 2, 1) in feats["motif_bonds"]
-    assert (1, 1, 2, 17) in feats["motif_bonds"]
-    assert letters(feats["msa_unpaired"]["seq"]) == ["AC" + "M" * 8 + "FH"]
-    assert feats["msa_paired"]["seq"][0, [1, 10], 1].tolist() == [ord("D"), ord("G")]
-    assert torch.equal(feats["dense_exists"].bool(), feats["atom_indices"] >= 0)
+    assert (11, 0, 2, 1) in features["motif_bonds"]
+    assert (1, 1, 2, 17) in features["motif_bonds"]
+    assert letters(features["msa_unpaired"]["seq"]) == ["AC" + "M" * 8 + "FH"]
+    assert features["msa_paired"]["seq"][0, [1, 10], 1].tolist() == [ord("D"), ord("G")]
+    assert torch.equal(features["dense_exists"].bool(), features["atom_indices"] >= 0)
 
 
 def test_large_assembly_keeps_only_asymmetric_unit_atoms_in_features():
     target = Complex([RNA("G", copies=80)], sym=60)
-    feats = features(target)
+    features = _prepare(target)
     # 110,400 exported atoms require only 80 tokens prior to symmetry expansion.
-    assert feats["n_tokens"] == len(feats["asu_atoms"]) == 80
-    assert feats["count"].tolist() == [60] * 80
-    assert target.sym * sum(map(len, feats["asu_atoms"])) == 110_400
-    assert feats["bonds"].shape == (80, 80)
+    assert features["n_tokens"] == len(features["asu_atoms"]) == 80
+    assert features["count"].tolist() == [60] * 80
+    assert target.sym * sum(map(len, features["asu_atoms"])) == 110_400
+    assert features["bonds"].shape == (80, 80)
 
 
 def test_unpaired_attention_separates_more_than_255_entities():
     # Global symmetry gives each input copy its own entity and one MSA column here.
-    feats = features(Complex([Protein("A", copies=256)], sym=2))
-    assert feats["entity_id"].tolist() == list(range(256))
-    assert torch.equal(feats["unpaired_mask"], torch.eye(256, dtype=torch.bool))
+    features = _prepare(Complex([Protein("A", copies=256)], sym=2))
+    assert features["entity_id"].tolist() == list(range(256))
+    assert torch.equal(features["unpaired_mask"], torch.eye(256, dtype=torch.bool))
 
 
 def test_ligand_copies_share_atom_order_but_have_distinct_entity_ids():
     pytest.importorskip("rdkit")
-    feats = features(Complex([Ligand(smiles="CCO", copies=2)]))
-    assert feats["entity_id"].tolist() == [0, 0, 0, 1, 1, 1]
-    for chain in feats["asu_atoms"]:
+    features = _prepare(Complex([Ligand(smiles="CCO", copies=2)]))
+    assert features["entity_id"].tolist() == [0, 0, 0, 1, 1, 1]
+    for chain in features["asu_atoms"]:
         assert [site.atom_name for site in chain] == ["C", "C1", "O"]
-    assert feats["bonds"][0, 1] == feats["bonds"][1, 0] == 1
+    assert features["bonds"][0, 1] == features["bonds"][1, 0] == 1

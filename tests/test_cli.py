@@ -63,7 +63,13 @@ def test_defaults_and_overwrite(loader, capsys):
         ),
     )
     assert destination.read_text() == prediction.mmcif
-    assert "ca_rg=1.25A" in capsys.readouterr().out
+    report = capsys.readouterr().out
+    assert str(destination) in report
+    assert "n_tokens=1" in report
+    assert "solve_loss=0.125000" in report
+    assert "valid_bonds_ratio=0.7500" in report
+    assert "symmetry=C" in report
+    assert "ca_rg=1.25 Å" in report
 
 
 @pytest.mark.parametrize("prefix", ["../previous", r"..\previous", "absolute"])

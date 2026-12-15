@@ -83,7 +83,7 @@ def test_attention_tiles_match_dense_attention():
 
 def test_diffusion_masks_and_noise_draws_with_self_conditioning():
     target = Complex([Protein("AG"), RNA("C")])
-    feats = prepare_features(
+    features = prepare_features(
         target,
         alignments=load_alignments(target),
         compress_target=None,
@@ -91,13 +91,13 @@ def test_diffusion_masks_and_noise_draws_with_self_conditioning():
         smiles_rng=random.Random(7),
         mesh=None,
     )
-    feats["achiral_mask"][0] = 1
+    features["achiral_mask"][0] = 1
     options = InferenceOptions(step_stride=7500, self_cond_iters=2, chunk_size=2, online_qkv=True)
     with torch.random.fork_rng(devices=[]):
         torch.default_generator.manual_seed(9)
         model = OC2Denoiser(c_z=64, num_blocks=2, msa_blocks=1).eval()
         torch.default_generator.manual_seed(7)
-        geometry = sample_geometry(model, feats, spread=30, options=options)
+        geometry = sample_geometry(model, features, spread=30, options=options)
 
         # Initial noise plus one draw per transition (10000 -> 2500 -> 0).
         expected_rng = torch.Generator().manual_seed(7)
@@ -112,4 +112,4 @@ def test_diffusion_masks_and_noise_draws_with_self_conditioning():
     assert torch.isfinite(slots).all()
     assert slots[0, ..., :3].count_nonzero() == 0
     assert slots[0, ..., 3].count_nonzero() > 0
-    assert slots[:, feats["sparse_exists"] == 0].count_nonzero() == 0
+    assert slots[:, features["sparse_exists"] == 0].count_nonzero() == 0

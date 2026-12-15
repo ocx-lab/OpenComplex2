@@ -1,4 +1,4 @@
-"""The oc2 command translates flags to the same ordered inputs used by Python."""
+"""Sample structures with OpenComplex2 and write one mmCIF file per sample."""
 
 from __future__ import annotations
 
@@ -25,20 +25,34 @@ from .options import (
     positive_int,
     validate_seed,
 )
+from .prediction import Prediction
+
+
+def _output_path(directory: Path, prefix: str, index: int) -> Path:
+    return directory / f"{prefix}_{index:04d}.cif"
 
 
 def _parser() -> argparse.ArgumentParser:
+    out_dir = Path("outputs")
+    prefix = "sample"
     parser = argparse.ArgumentParser(
         prog="oc2",
-        description="Sample OpenComplex2 structures from local weights and optional A3Ms.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        usage="%(prog)s INPUT... [OPTIONS]",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Predict structures and sample ensembles with OpenComplex2.\n\n"
+            "Example from the repository root\n"
+            f"  oc2 --ckpt {DEFAULT_CHECKPOINT.name} --protein ACDEFGHIK:examples/protein.a3m\n"
+            f"  Writes {_output_path(out_dir, prefix, 0)} by default. Existing files are replaced."
+        ),
     )
+
     inputs = parser.add_argument_group(
-        "chains in input order",
-        "Append repeatable flags after JSON chains, in the order listed here.",
+        "inputs",
+        "Supply at least one chain. Repeatable flags follow JSON in the order shown.",
     )
     inputs.add_argument(
-        "--input-json", type=Path, help="JSON array of chain objects with type and seq."
+        "--input-json", type=Path, metavar="FILE", help="JSON array of chains with type and seq."
     )
     for name, label in (
         ("protein", "Protein"),
@@ -50,112 +64,148 @@ def _parser() -> argparse.ArgumentParser:
             action="append",
             default=[],
             metavar="SEQ[:A3M]",
-            help=f"{label} with optional unpaired alignment.",
+            help=f"{label} and optional unpaired A3M.",
         )
     inputs.add_argument("--dna", action="append", default=[], metavar="SEQ", help="DNA sequence.")
     inputs.add_argument(
-        "--smiles", action="append", default=[], help="Ligand SMILES, requires RDKit."
+        "--smiles", action="append", default=[], help="Ligand SMILES. Requires RDKit."
     )
     inputs.add_argument(
-        "--paired-a3m", type=Path, help="Paired alignment over protein and RNA entities."
+        "--paired-a3m",
+        type=Path,
+        metavar="FILE",
+        help="Paired alignment of protein and RNA entities.",
     )
     inputs.add_argument(
-        "--sym", type=int, default=DEFAULT_SYMMETRY, help="Global symmetry multiplier from 1 to 60."
+        "--sym",
+        type=int,
+        metavar="N",
+        default=DEFAULT_SYMMETRY,
+        help="Symmetry multiplier from 1 to 60 (default: %(default)s).",
     )
 
-    msa = parser.add_argument_group("local MSA search")
-    msa.add_argument(
-        "--msa-enabled",
-        action="store_true",
-        help="Run local HMMER search for missing alignments. Requires --msa-path.",
-    )
-    msa.add_argument(
-        "--msa-path",
+    files = parser.add_argument_group("weights and output")
+    files.add_argument(
+        "--ckpt",
         type=Path,
-        help=f"Local FASTA directory. Default cache under <msa-path>/{DEFAULT_CACHE_SUBDIR}.",
+        metavar="FILE",
+        default=DEFAULT_CHECKPOINT,
+        help=f"Weights (default: {DEFAULT_CHECKPOINT.name} in the package).",
     )
-    msa.add_argument(
-        "--msa-cache-dir",
+    files.add_argument(
+        "--out-dir",
         type=Path,
-        help="Reuse an A3M cache offline, or override the search cache directory.",
+        metavar="DIR",
+        default=out_dir,
+        help="Write mmCIF files here (default: %(default)s).",
     )
-    msa.add_argument(
-        "--msa-pair",
-        action="store_true",
-        help=(
-            "Resolve species-paired hits with --msa-enabled or --msa-cache-dir. "
-            "Building a new pairing requires your own taxonomy files."
-        ),
+    files.add_argument(
+        "--prefix", default=prefix, help="Filename prefix without a path (default: %(default)s)."
     )
 
     sampling = parser.add_argument_group("sampling")
     defaults = InferenceOptions()
     sampling.add_argument(
-        "--num-samples", type=int, default=DEFAULT_SAMPLES, help="Number of structures."
+        "--num-samples",
+        type=int,
+        metavar="N",
+        default=DEFAULT_SAMPLES,
+        help="Number of structures (default: %(default)s).",
     )
     sampling.add_argument(
-        "--seed", type=int, default=DEFAULT_SEED, help="Seed for the entire request."
+        "--seed", type=int, default=DEFAULT_SEED, help="Request seed (default: %(default)s)."
     )
     sampling.add_argument(
         "--spread",
         default=DEFAULT_SPREAD,
-        help=f"Cycle presets or codes separated by commas. Presets include {', '.join(SPREAD_PRESETS)}.",
+        metavar="PRESET",
+        help=(
+            "Cycle through comma-separated presets or codes (default: %(default)s). "
+            f"Choose from {', '.join(SPREAD_PRESETS)}."
+        ),
     )
     sampling.add_argument(
         "--step-stride",
         type=int,
+        metavar="N",
         default=defaults.step_stride,
-        help="Stride across 10,000 diffusion steps.",
+        help="Stride across 10,000 diffusion steps (default: %(default)s).",
     )
     sampling.add_argument(
         "--self-cond-iters",
         type=int,
+        metavar="N",
         default=defaults.self_cond_iters,
-        help="Self-conditioning passes per noise level.",
+        help="Self-conditioning passes per level (default: %(default)s).",
     )
     sampling.add_argument(
         "--compress-target",
         type=int,
+        metavar="N",
         default=defaults.compress_target,
-        help="Target token count for protein motif compression.",
+        help="Target token count after protein compression.",
     )
 
-    runtime = parser.add_argument_group("execution and output")
+    runtime = parser.add_argument_group("execution")
     runtime.add_argument(
-        "--chunk-size",
-        type=int,
-        default=defaults.chunk_size,
-        help="Tile width in tokens. Automatic width 256 above 512 tokens.",
-    )
-    runtime.add_argument(
-        "--online-qkv",
-        action="store_true",
-        default=defaults.online_qkv,
-        help="Compute projections per tile. Requires --chunk-size.",
+        "--device", default=DEFAULT_DEVICE, help="CPU or CUDA device (default: %(default)s)."
     )
     runtime.add_argument(
         "--compile",
         action=argparse.BooleanOptionalAction,
         default=DEFAULT_COMPILE,
-        help="Compile pivotal attention.",
+        help="Compile pivotal attention (default: %(default)s).",
     )
-    runtime.add_argument("--device", default=DEFAULT_DEVICE, help="CPU or CUDA device.")
+    runtime.add_argument(
+        "--chunk-size",
+        type=int,
+        metavar="N",
+        default=defaults.chunk_size,
+        help="Tile width in tokens (dense through 512, then 256).",
+    )
+    runtime.add_argument(
+        "--online-qkv",
+        action="store_true",
+        default=defaults.online_qkv,
+        help="Recompute projections per tile. Requires --chunk-size.",
+    )
     runtime.add_argument(
         "--sp-size",
         type=int,
+        metavar="S",
         default=DEFAULT_SP_SIZE,
-        help="Grid width S. Launch S² processes with torchrun.",
+        help="Grid width for S² torchrun processes (default: %(default)s).",
     )
-    runtime.add_argument(
-        "--ckpt", type=Path, default=DEFAULT_CHECKPOINT, help="Local OC2 checkpoint."
+
+    msa = parser.add_argument_group(
+        "optional local MSA search",
+        "By default, missing alignments use the query sequence alone.",
     )
-    runtime.add_argument(
-        "--out-dir",
+    msa.add_argument(
+        "--msa-enabled",
+        action="store_true",
+        help="Search for missing A3Ms with HMMER. Needs --msa-path.",
+    )
+    msa.add_argument(
+        "--msa-path",
         type=Path,
-        default=Path("outputs"),
-        help="Output directory. Existing mmCIF files are replaced.",
+        metavar="DIR",
+        help=f"FASTA directory. Default cache in DIR/{DEFAULT_CACHE_SUBDIR}.",
     )
-    runtime.add_argument("--prefix", default="sample", help="mmCIF filename prefix without a path.")
+    msa.add_argument(
+        "--msa-cache-dir",
+        type=Path,
+        metavar="DIR",
+        help="Read cached A3Ms offline or override the search cache.",
+    )
+    msa.add_argument(
+        "--msa-pair",
+        action="store_true",
+        help=(
+            "Use --msa-enabled or --msa-cache-dir to pair hits by species. "
+            "New pairings require your own taxonomy.mdb and taxonomy_all.npz."
+        ),
+    )
     return parser
 
 
@@ -171,6 +221,19 @@ def _target(args: argparse.Namespace) -> Complex:
     chains.extend(DNA(sequence) for sequence in args.dna)
     chains.extend(Ligand(smiles=value) for value in args.smiles)
     return Complex(chains, paired_a3m=args.paired_a3m, sym=args.sym)
+
+
+def _report(result: Prediction, path: Path, total: int) -> None:
+    progress = f"[{result.sample_index + 1}/{total}]"
+    metrics = result.metrics
+    radius = f"  ca_rg={metrics.ca_rg:.2f} Å" if metrics.ca_rg is not None else ""
+    print(
+        f"{progress} {path}  n_tokens={result.n_tokens}  spread={result.spread}\n"
+        f"{' ' * len(progress)} solve_loss={metrics.solve_loss:.6f}  "
+        f"valid_bonds_ratio={metrics.valid_bonds_ratio:.4f}  "
+        f"symmetry={metrics.symmetry}{radius}",
+        flush=True,
+    )
 
 
 def _run(args: argparse.Namespace) -> None:
@@ -209,16 +272,9 @@ def _run(args: argparse.Namespace) -> None:
     ):
         if result is None:
             continue
-        index = result.sample_index
-        path = result.save_mmcif(args.out_dir / f"{args.prefix}_{index:04d}.cif", overwrite=True)
-        metrics = result.metrics
-        radius = f" ca_rg={metrics.ca_rg:.2f}A" if metrics.ca_rg is not None else ""
-        print(
-            f"[{index + 1}/{args.num_samples}] {path} | tokens={result.n_tokens} spread={result.spread} "
-            f"loss={metrics.solve_loss:.6f} valid_bonds={metrics.valid_bonds_ratio:.4f} "
-            f"sym={metrics.symmetry}{radius}",
-            flush=True,
-        )
+        path = _output_path(args.out_dir, args.prefix, result.sample_index)
+        result.save_mmcif(path, overwrite=True)
+        _report(result, path, args.num_samples)
 
 
 def main(argv: Sequence[str] | None = None) -> None:

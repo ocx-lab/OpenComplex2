@@ -43,9 +43,11 @@ def _features():
     }
 
 
-def _reconstruct(feats):
+def _reconstruct(features):
     geometry = torch.ones((2, 2, GEOM_DIM))
-    return solver.reconstruct(geometry, feats, request_seed=7, sample_index=3, sp_size=1, spread=45)
+    return solver.reconstruct(
+        geometry, features, request_seed=7, sample_index=3, sp_size=1, spread=45
+    )
 
 
 @pytest.fixture
@@ -118,14 +120,14 @@ def test_save_protects_existing_files(prediction, tmp_path):
 
 
 def test_assign_copies_before_export(monkeypatch):
-    feats = _features()
-    feats["sym_multiplier"] = 2
-    feats["motif_bonds"] = [(0, 1, 0, 1)]
+    features = _features()
+    features["sym_multiplier"] = 2
+    features["motif_bonds"] = [(0, 1, 0, 1)]
     dense = torch.zeros((2, 2, DENSE_ATOMS, 3))
     dense[0, :, 0, 0] = torch.tensor([12.0, 1.0])
     dense[1, :, 1, 0] = torch.tensor([2.0, 10.0])
     monkeypatch.setattr(solver, "_solve", lambda *_: (dense, 0.0, "C"))
-    result = _reconstruct(feats)
+    result = _reconstruct(features)
     assert "".join(a.chain_id for a in result.atoms) == "AAABCCCD"
     assert result.metrics.valid_bonds_ratio == 1.0
     assert result.metrics.ca_rg is None
@@ -135,15 +137,15 @@ def test_assign_copies_before_export(monkeypatch):
 
 
 def test_solver_gradients_and_single_chain_radius():
-    feats = _features()
-    feats["asu_atoms"] = [
+    features = _features()
+    features["asu_atoms"] = [
         [AtomSite(1, 1, "MSE", "CA", "C", 0, 0), AtomSite(2, 1, "GLY", "CA", "C", 1, 0)]
     ]
-    feats["chains"] = [ChainInfo(1, "protein", ("MSE", "GLY"), False)]
+    features["chains"] = [ChainInfo(1, "protein", ("MSE", "GLY"), False)]
     precision = torch.get_float32_matmul_precision()
     with torch.random.fork_rng(devices=[]), torch.no_grad():
         torch.random.default_generator.manual_seed(7)
-        result = _reconstruct(feats)
+        result = _reconstruct(features)
         assert not torch.is_grad_enabled()
     assert torch.get_float32_matmul_precision() == precision
     assert np.isfinite(result.metrics.solve_loss)
@@ -168,8 +170,8 @@ def test_converged_start_skips_remaining_random_draws(monkeypatch):
 
 
 def test_nan_starts_restore_precision_and_preserve_cause(monkeypatch):
-    feats = _features()
-    feats["achiral_mask"][0] = torch.nan
+    features = _features()
+    features["achiral_mask"][0] = torch.nan
     trial = Mock(wraps=solver._solve_single_start)
     monkeypatch.setattr(solver, "_solve_single_start", trial)
     previous = torch.get_float32_matmul_precision()
@@ -179,7 +181,7 @@ def test_nan_starts_restore_precision_and_preserve_cause(monkeypatch):
             torch.random.fork_rng(devices=[]),
             pytest.raises(RuntimeError, match="All structure solver starts") as caught,
         ):
-            _reconstruct(feats)
+            _reconstruct(features)
         assert "NaN" in str(caught.value.__cause__)
         assert torch.get_float32_matmul_precision() == "high"
         assert trial.call_count == 3

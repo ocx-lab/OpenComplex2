@@ -24,6 +24,10 @@ msa = ["hmmer>=3.4.0.2", "lmdb>=2.2.0"]
 ligands = ["rdkit"]
 dev = ["gemmi", "pytest>=8", "ruff>=0.11"]
 
+[project.urls]
+Repository = "https://github.com/ocx-lab/OpenComplex2"
+Issues = "https://github.com/ocx-lab/OpenComplex2/issues"
+
 [project.scripts]
 oc2 = "opencomplex2.cli:main"
 

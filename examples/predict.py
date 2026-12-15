@@ -12,5 +12,5 @@ model = oc2.load_model("oc2_params.pt")
 protein = oc2.Protein("ACDEFGHIK", a3m="examples/protein.a3m")
 result = model.predict(protein)
 if result is not None:
-    result.save_mmcif(output)
-    print(result.summary())
+    path = result.save_mmcif(output)
+    print(f"Saved {path} ({len(result.atoms)} atoms)")

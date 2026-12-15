@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field
-from typing import NamedTuple, TypeAlias
+from typing import NamedTuple, TypeAlias, TypedDict
 
 import numpy as np
 import torch
+from torch.distributed.device_mesh import DeviceMesh
 
 from .chemistry import RES_TO_ID, RESIDUE_TEMPLATES, modified_template, parse_smiles
 from .constants import DENSE_ATOMS, NUM_SLOTS, SLOT_SIZE
@@ -58,6 +59,39 @@ class AtomSite(NamedTuple):
     element: str
     token: int
     slot: int
+
+
+class _AtomFeatures(TypedDict):
+    """Map the model's sparse slots to dense solver slots. Both masks mark occupied slots with 1."""
+
+    bonds: torch.Tensor  # [local row, local column] bond classes
+    sparse_exists: torch.Tensor  # [motif, sparse slot]
+    atom_indices: torch.Tensor  # [motif, dense slot] -> sparse slot or -1 for padding
+    dense_exists: torch.Tensor  # [motif, dense slot]
+    asu_atoms: list[list[AtomSite]]  # [chain][atom] in export order
+    motif_bonds: list[tuple[int, int, int, int]]  # (motif i, motif j, slot i, slot j)
+    chains: list[ChainInfo]
+
+
+class Features(_AtomFeatures):
+    """One sample shared by diffusion and reconstruction. Each motif is one network token.
+
+    Both tau[motif, position] and the MSA tracks [row, motif, position] have
+    two positions per motif. An absent second position is zero-padded.
+    """
+
+    grid: PairGrid
+    n_tokens: int
+    sym_multiplier: int
+    tau: torch.Tensor
+    count: torch.Tensor  # [motif] number of symmetry copies
+    anchor_ch: torch.Tensor  # [motif] flattened distance channel of the first atom
+    achiral_mask: torch.Tensor  # [motif] 1 keeps only distances in this reference frame
+    single_atom: torch.Tensor  # [motif] true for a token representing one atom
+    entity_id: torch.Tensor  # [motif]
+    msa_paired: dict[str, torch.Tensor]
+    msa_unpaired: dict[str, torch.Tensor]
+    unpaired_mask: torch.Tensor  # [local row, global column] true within one MSA group
 
 
 @dataclass
@@ -215,12 +249,8 @@ def _compress(intervals: list[_Interval], budget: int) -> list[_Interval]:
 
 def _pack_atoms(
     graph: _Graph, motifs: list[_Interval], grid: PairGrid, device: torch.device
-) -> dict:
-    """Map between the model's 134 sparse slots and the solver's 32 dense slots per motif.
-
-    atom_indices[motif, dense_slot] holds a sparse slot index or -1 for padding.
-    sparse_exists and dense_exists mark occupied slots as 1 in the two layouts.
-    """
+) -> _AtomFeatures:
+    """Map between the model's 134 sparse slots and the solver's 32 dense slots per motif."""
     n_tokens = len(motifs)
     sparse_exists = torch.zeros((n_tokens, NUM_SLOTS), dtype=torch.float32)
     atom_indices = torch.full((n_tokens, DENSE_ATOMS), -1, dtype=torch.long)
@@ -280,15 +310,9 @@ def prepare_features(
     compress_target: int | None,
     device: torch.device,
     smiles_rng: random.Random,
-    mesh,
-) -> dict:
-    """Build one sample. Each compressed motif is one network token.
-
-    tau[motif, position] and MSA tracks [row, motif, position] have two positions
-    per motif, with zero padding for an absent second position. On each rank,
-    unpaired_mask[local row, global column] is true for motifs in the same MSA group.
-    An achiral_mask value of 1 keeps only distances for that reference motif.
-    """
+    mesh: DeviceMesh | None,
+) -> Features:
+    """Build one sample with up to two residue positions per motif."""
     graph = _tokenize(target, alignments, smiles_rng)
     paired, unpaired, group_ids = sample_alignments(alignments)
     tokens = graph.tokens

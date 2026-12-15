@@ -14,6 +14,7 @@ from scipy.optimize import linear_sum_assignment
 
 from .chemistry import AMINO_ACIDS
 from .constants import DENSE_ATOMS, NUM_SLOTS
+from .features import Features
 from .parallel import PairGrid
 from .prediction import Atom, Metrics, Prediction, export_atoms
 
@@ -288,24 +289,24 @@ def _starts(copies: int, device: torch.device) -> Iterator[tuple[str, torch.Tens
                 yield symmetry, rotations, offset
 
 
-def _solve(dense_xyzd: torch.Tensor, feats: dict) -> tuple[torch.Tensor, float, str]:
+def _solve(dense_xyzd: torch.Tensor, features: Features) -> tuple[torch.Tensor, float, str]:
     """Keep the lowest-loss start in full float32 precision on every rank."""
     best = None
     last_error = None
     previous_precision = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
     try:
-        for symmetry, rotations, offset in _starts(feats["sym_multiplier"], dense_xyzd.device):
+        for symmetry, rotations, offset in _starts(features["sym_multiplier"], dense_xyzd.device):
             try:
                 coords, loss = _solve_single_start(
                     dense_xyzd,
-                    feats["dense_exists"],
-                    feats["achiral_mask"],
-                    feats["single_atom"],
-                    feats["entity_id"],
+                    features["dense_exists"],
+                    features["achiral_mask"],
+                    features["single_atom"],
+                    features["entity_id"],
                     rotations,
                     offset,
-                    feats["grid"],
+                    features["grid"],
                 )
             except _NaNLoss as exc:
                 last_error = exc
@@ -340,7 +341,7 @@ def _ca_radius(atoms: tuple[Atom, ...], coordinates: NDArray[np.float32]) -> flo
 
 def reconstruct(
     pred_x0: torch.Tensor,
-    feats: dict,
+    features: Features,
     *,
     request_seed: int,
     sample_index: int,
@@ -353,26 +354,28 @@ def reconstruct(
     Trim grid padding, gather the occupied atom slots and zero unused entries
     before fitting the full structure across all ranks.
     """
-    grid = feats["grid"]
-    n_rows = len(feats["atom_indices"][grid.rows])
-    slots = feats["atom_indices"][grid.cols]
+    grid = features["grid"]
+    n_rows = len(features["atom_indices"][grid.rows])
+    slots = features["atom_indices"][grid.cols]
     indices = slots.clamp_min(0)[None, :, :, None].expand(n_rows, -1, -1, 4)
     tile = pred_x0[:n_rows, : len(slots)].unflatten(-1, (NUM_SLOTS, 4))
     dense_xyzd = torch.gather(tile, 2, indices).mul_(
-        feats["dense_exists"][None, grid.cols, :, None]
+        features["dense_exists"][None, grid.cols, :, None]
     )
 
-    best_coords, loss, symmetry = _solve(dense_xyzd, feats)
+    best_coords, loss, symmetry = _solve(dense_xyzd, features)
     if grid.rank != 0:
         return None
-    dense, valid_ratio = _assign_symmetric_copies(best_coords.cpu().numpy(), feats["motif_bonds"])
-    atoms, coordinates = export_atoms(dense, feats["asu_atoms"])
+    dense, valid_ratio = _assign_symmetric_copies(
+        best_coords.cpu().numpy(), features["motif_bonds"]
+    )
+    atoms, coordinates = export_atoms(dense, features["asu_atoms"])
     return Prediction(
         request_seed=request_seed,
         sample_index=sample_index,
         sp_size=sp_size,
         spread=spread,
-        n_tokens=feats["n_tokens"],
+        n_tokens=features["n_tokens"],
         metrics=Metrics(
             solve_loss=float(loss),
             valid_bonds_ratio=float(valid_ratio),
@@ -381,5 +384,5 @@ def reconstruct(
         ),
         atoms=atoms,
         coordinates=coordinates,
-        _chains=tuple(feats["chains"]) * feats["sym_multiplier"],
+        _chains=tuple(features["chains"]) * features["sym_multiplier"],
     )

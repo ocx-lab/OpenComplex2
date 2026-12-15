@@ -6,6 +6,7 @@ import torch
 from torch import Tensor
 
 from .constants import GEOM_DIM, NUM_SLOTS
+from .features import Features
 from .network import OC2Denoiser, chunk_slices
 from .options import InferenceOptions
 
@@ -19,7 +20,7 @@ def _sigmoid_alpha_bar() -> Tensor:
     return ((s[-1] - s) / (s[-1] - s[0])).float()
 
 
-def _mask_geometry_(geometry: Tensor, features: dict) -> Tensor:
+def _mask_geometry_(geometry: Tensor, features: Features) -> Tensor:
     """Zero absent slots and keep only distances for achiral reference tokens."""
     grid = features["grid"]
     slots = geometry.view(grid.block, grid.block, NUM_SLOTS, 4)
@@ -31,7 +32,7 @@ def _mask_geometry_(geometry: Tensor, features: dict) -> Tensor:
 @torch.no_grad()
 def sample_geometry(
     model: OC2Denoiser,
-    feats: dict,
+    features: Features,
     *,
     spread: int,
     options: InferenceOptions,
@@ -43,16 +44,16 @@ def sample_geometry(
     representation. Self-conditioning feeds back one anchor distance channel
     per pair across both iterations and noise levels.
     """
-    grid = feats["grid"]
-    device, n = feats["tau"].device, grid.block
+    grid = features["grid"]
+    device, n = features["tau"].device, grid.block
     chunk_size = options.chunk_size
     if chunk_size is None and grid.n > 512:
         chunk_size = 256  # The pivot axis still spans the full sequence.
 
     alpha_bars = _sigmoid_alpha_bar().to(device)
     # Unpaired attention is local to one alignment group. True means allowed.
-    unpaired_bias = (feats["unpaired_mask"].float() - 1.0)[..., None] * 1e9
-    anchor_index = feats["anchor_ch"][None, grid.j, None].expand(n, -1, 1)
+    unpaired_bias = (features["unpaired_mask"].float() - 1.0)[..., None] * 1e9
+    anchor_index = features["anchor_ch"][None, grid.j, None].expand(n, -1, 1)
 
     x_t = torch.randn((n, n, GEOM_DIM), device=device, dtype=torch.float32)
     anchor_distances = None
@@ -64,9 +65,9 @@ def sample_geometry(
         while True:
             z = model.embedder(
                 x_t,
-                feats["tau"],
-                feats["bonds"],
-                feats["count"],
+                features["tau"],
+                features["bonds"],
+                features["count"],
                 spread,
                 model.work_dtype,
                 grid,
@@ -76,8 +77,8 @@ def sample_geometry(
                 z,
                 anchor_distances,
                 time_embedding,
-                feats["msa_paired"],
-                feats["msa_unpaired"],
+                features["msa_paired"],
+                features["msa_unpaired"],
                 unpaired_bias,
                 grid,
                 chunk_size=chunk_size,
@@ -91,7 +92,7 @@ def sample_geometry(
             # Between passes only the anchor distances are needed.
             del raw_x0
 
-        pred_x0 = _mask_geometry_(raw_x0.float(), feats)
+        pred_x0 = _mask_geometry_(raw_x0.float(), features)
         del raw_x0
         if t == 0:
             return pred_x0
