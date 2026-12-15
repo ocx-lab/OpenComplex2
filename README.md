@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://www.biorxiv.org/content/10.1101/2025.05.01.651643v2">OC2 Technical Report (bioRxiv)</a> ·
-  OC2.5 Paper (coming soon) ·
+  OC2 Paper (coming soon) ·
   <a href="https://huggingface.co/ocxlabs/OpenComplex2">Model weights (v2.5)</a>
   <br>
   <a href="#quick-start">Quick start</a> ·
@@ -238,8 +238,8 @@ and token compression options.
 ## Citation
 
 If you use OpenComplex2 (including the v2.5 model and software) in your research,
-please cite the OpenComplex2 technical report below. The companion paper for
-OpenComplex2 v2.5 will be added upon release.
+please cite the OpenComplex2 technical report below.
+We will add a citation for the OC2 paper when it is available.
 
 ```bibtex
 @techreport{opencomplex2025towards,
