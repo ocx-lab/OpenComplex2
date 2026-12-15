@@ -22,6 +22,9 @@ prediction and conformational ensemble sampling. This repository provides the
 all-atom 3D structures and ensembles in mmCIF format from polymer sequences and ligand
 SMILES.
 
+For NPU inference with FlagOS, use
+[OpenComplex2-FlagOS](https://github.com/ocx-lab/OpenComplex2-FlagOS).
+
 ## Overview
 
 ![OpenComplex2 overview showing perturbation responses, multimodal sampling, paired-ensemble analysis and the diffusion architecture](img/oc2_overview.png)
