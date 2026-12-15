@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="https://www.biorxiv.org/content/10.1101/2025.05.01.651643v2">Paper</a> ·
+  <a href="https://huggingface.co/ocxlabs/OpenComplex2">Model weights</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#ensembles-and-reproducibility">Ensembles</a> ·
   <a href="#complexes-and-alignments">Complexes</a> ·
@@ -41,9 +42,9 @@ outside this repository.*
 
 ## Quick start
 
-> **Model weights:** Inference requires a local checkpoint (`oc2_params.pt`), which is
-> distributed separately; public download links will be posted here upon release. You
-> can install the package and inspect `oc2 --help` without the checkpoint.
+> **Model weights:** Inference requires the `oc2_params.pt` checkpoint hosted on
+> Hugging Face at [`ocxlabs/OpenComplex2`](https://huggingface.co/ocxlabs/OpenComplex2).
+> You can install the package and inspect `oc2 --help` without the checkpoint.
 
 ### Install
 
@@ -64,9 +65,11 @@ oc2 --version
 oc2 --help
 ```
 
-Place `oc2_params.pt` in the repository root to run the examples below. OC2 runs
-entirely offline and never downloads weights or transmits sequences to external
-services.
+Download `oc2_params.pt` from [`ocxlabs/OpenComplex2`](https://huggingface.co/ocxlabs/OpenComplex2)
+into the repository root to run the examples below (via the Hugging Face web interface
+or `hf download ocxlabs/OpenComplex2 oc2_params.pt --local-dir .`). At runtime, OC2
+operates entirely offline and never downloads weights automatically or transmits
+sequences to external services.
 
 <details>
 <summary>Verify checkpoint SHA-256</summary>
