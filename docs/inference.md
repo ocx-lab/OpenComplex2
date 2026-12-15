@@ -78,9 +78,11 @@ Index zero uses the request seed and accounts for CPU parameter initialization.
 For each later index, OC2 derives an independent stream from NumPy's
 `SeedSequence([seed, sample_index])`. Changing the sample count, stopping early
 or consuming random numbers between calls does not shift the remaining samples.
-Keep the input, A3M rows, weights, settings, hardware and parallel grid fixed.
-Bitwise equality is not guaranteed. Overlapping calls from different threads
-are unsupported.
+For reproducible comparisons, record the OC2 and PyTorch versions alongside
+the inputs, A3M rows, weights, settings, hardware and parallel grid. Keep all
+of them fixed when recomputing a sample. Changing PyTorch versions can change
+coordinates and diagnostics even on the same CPU. Bitwise equality is not
+guaranteed. Overlapping calls from different threads are unsupported.
 
 ## Read a prediction
 
