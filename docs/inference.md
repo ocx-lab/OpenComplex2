@@ -1,7 +1,7 @@
 # Inference with OpenComplex2
 
-Follow the [installation guide](../README.md#install) and download
-[`oc2_params.pt`](https://huggingface.co/ocxlabs/OpenComplex2) into the repository root
+Follow the [installation guide](../README.md#install) and
+[get access to the weights](../README.md#download-the-weights). Save `oc2_params.pt` in the repository root
 to run the examples below. PyTorch 2.10 is recommended, though any existing PyTorch
 2.6+ build for your hardware will work. To enable both small-molecule ligands (RDKit)
 and local MSA search (HMMER and LMDB), install with `python -m pip install '.[all]'`.
