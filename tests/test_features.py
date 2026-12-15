@@ -31,7 +31,7 @@ def letters(tensor):
 
 def test_entity_columns_and_paired_rna_with_insertions(tmp_path):
     a = tmp_path / "a.a3m"
-    a.write_text("# comment\n>query\nAxC\x00>hit\naAaaG\n")
+    a.write_text("# comment\n>query\nA.C\x00>hit\naAaaG\n")
     b = tmp_path / "b.a3m"
     b.write_text(">query\nG\nU\n>hit\nG-" + "b" * 40 + "\n")
     pair = tmp_path / "pair.a3m"
@@ -153,6 +153,26 @@ def test_unpaired_attention_separates_more_than_255_entities():
     features = _prepare(Complex([Protein("A", copies=256)], sym=2))
     assert features["entity_id"].tolist() == list(range(256))
     assert torch.equal(features["unpaired_mask"], torch.eye(256, dtype=torch.bool))
+
+
+@pytest.mark.parametrize(
+    ("smiles", "names"),
+    [
+        ("NCC#N", ("N", "C", "C1", "N1")),
+        ("[H]OC(Cl)CCl", ("O", "C", "Cl", "C1", "Cl1")),
+        ("[Na+].CC(=O)[O-]", ("Na", "C", "C1", "O", "O1")),
+    ],
+)
+def test_ligand_input_order_survives_compression_and_copies(smiles, names):
+    pytest.importorskip("rdkit")
+    ligand = Ligand(smiles=smiles, copies=2)
+    assert ligand.heavy_atom_names == names
+    target = Complex([Protein("GAGG"), ligand])
+    for budget in (None, 1):
+        features = _prepare(target, compress_target=budget)
+        for chain in features["asu_atoms"][1:]:
+            assert tuple(site.atom_name for site in chain) == names
+            assert tuple(site.order for site in chain) == tuple(range(len(names)))
 
 
 def test_ligand_copies_share_atom_order_but_have_distinct_entity_ids():

@@ -50,7 +50,7 @@ class _AtomFeatures(TypedDict):
     atom_indices: torch.Tensor  # [motif, dense slot] -> sparse slot or -1 for padding
     dense_exists: torch.Tensor  # [motif, dense slot]
     asu_atoms: list[list[AtomSite]]  # [chain][atom] in export order
-    motif_bonds: list[tuple[int, int, int, int]]  # (motif i, motif j, slot i, slot j)
+    motif_bonds: list[tuple[int, int, int, int]]  # One (i, j, slot i, slot j) per physical bond
     chains: list[ChainInfo]
 
 
@@ -285,7 +285,9 @@ def _pack_atoms(
         a, b = offset_u + atom_u, offset_v + atom_v
         bond_classes[i, j] = order
         bond_classes[j, i] = order + (0 if both_atoms else 3)
-        motif_bonds.extend(((i, j, a, b), (j, i, b, a)))
+        # The network uses both directions. Reconstruction counts this bond once,
+        # just as it would if compression had put both atoms in the same motif.
+        motif_bonds.append((i, j, a, b))
     motif_bonds.extend(intra_bonds)
     bonds = bond_classes.to(device)
     if grid.mesh is not None:
@@ -321,7 +323,8 @@ def prepare_features(
     first = [tokens[start] for start, _, _ in motifs]
     left = np.array([token.msa_col for token in first], dtype=np.int64)
     right = np.array([tokens[end].msa_col for _, end, _ in motifs], dtype=np.int64)
-    has_second = np.array([int(end > start) for start, end, _ in motifs], dtype=np.int64)
+    # Keep the packed MSA in bytes until the final conversion to torch.long.
+    has_second = np.array([end > start for start, end, _ in motifs], dtype=np.uint8)
     groups = torch.as_tensor(group_ids[left], device=device)
 
     def pack_msa(track: Track) -> dict[str, torch.Tensor]:

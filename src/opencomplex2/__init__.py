@@ -1,10 +1,10 @@
-"""Local OpenComplex2 inference for single chains and ordered assemblies."""
+"""Local inference with the OpenComplex2 foundation model for chains and assemblies."""
 
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING
 
 from .inputs import DNA, RNA, Chain, Complex, Ligand, Protein, Target
-from .options import InferenceOptions
+from .options import InferenceOptions, parse_spread
 
 try:
     __version__ = version("opencomplex2")
@@ -28,6 +28,7 @@ __all__ = [
     "Target",
     "__version__",
     "load_model",
+    "parse_spread",
 ]
 
 if TYPE_CHECKING:

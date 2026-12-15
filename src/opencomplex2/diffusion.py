@@ -24,8 +24,10 @@ def _mask_geometry_(geometry: Tensor, features: Features) -> Tensor:
     """Zero absent slots and keep only distances for achiral reference tokens."""
     grid = features["grid"]
     slots = geometry.view(grid.block, grid.block, NUM_SLOTS, 4)
-    slots.mul_(features["sparse_exists"][None, grid.j, :, None])
-    slots[..., :3].mul_((1.0 - features["achiral_mask"][grid.i])[:, None, None, None])
+    # Multiplication by zero would carry NaN or Inf into the next denoising step.
+    # Keep errors visible in every channel the solver actually uses.
+    slots.masked_fill_(features["sparse_exists"][None, grid.j, :, None] == 0, 0)
+    slots[..., :3].masked_fill_(features["achiral_mask"][grid.i, None, None, None].bool(), 0)
     return geometry
 
 

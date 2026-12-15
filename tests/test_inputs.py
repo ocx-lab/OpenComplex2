@@ -5,10 +5,19 @@ import json
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
+import numpy as np
 import pytest
 
+from opencomplex2.chemistry import _smiles_template, parse_smiles
 from opencomplex2.inputs import DNA, RNA, Complex, Ligand, Protein, freeze_target
-from opencomplex2.msa import MSASearch, load_alignments
+from opencomplex2.msa import MSASearch, load_alignments, sample_alignments
+
+
+def test_residue_names_follow_one_exported_copy():
+    protein = Protein(" ac[mse] ", copies=2, cyclic=True)
+    assert protein.residue_names == ("ALA", "CYS", "MSE")
+    assert RNA(" acgu ", copies=2).residue_names == ("A", "C", "G", "U")
+    assert DNA("acgt").residue_names == ("DA", "DC", "DG", "DT")
 
 
 def test_ordered_immutable_inputs_and_paths(tmp_path, monkeypatch):
@@ -35,6 +44,7 @@ def test_ordered_immutable_inputs_and_paths(tmp_path, monkeypatch):
         (lambda: Protein("A[NLE]", cyclic=True), ValueError, "3 residues"),
         (lambda: Protein("AAAA", cyclic=1), TypeError, "boolean"),
         (lambda: Protein("A[UNK]"), ValueError, "residue"),
+        (lambda: Protein("Aß"), ValueError, "ASCII"),
         (lambda: RNA("AGT"), ValueError, "residue"),
         (lambda: Ligand(smiles=" "), ValueError, "smiles"),
         (lambda: Protein("A", a3m=7), TypeError, "a3m"),
@@ -49,6 +59,76 @@ def test_ordered_immutable_inputs_and_paths(tmp_path, monkeypatch):
 def test_invalid_inputs(constructor, error, message):
     with pytest.raises(error, match=message):
         constructor()
+
+
+@pytest.mark.parametrize("text", ["CCO label", "CC\tO", "CC\nO", "C\x00N", "C\u200bN"])
+def test_smiles_must_be_one_token(text):
+    with pytest.raises(ValueError, match="SMILES"):
+        Ligand(smiles=text)
+    with pytest.raises(ValueError, match="SMILES"):
+        parse_smiles(text, seed=1)
+    assert Ligand(smiles=" CCO\n").smiles == "CCO"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_double_bond_stereo_comes_only_from_input(legacy):
+    chem = pytest.importorskip("rdkit.Chem")
+    previous = chem.GetUseLegacyStereoPerception()
+    _smiles_template.cache_clear()
+    try:
+        chem.SetUseLegacyStereoPerception(legacy)
+        for smiles, order in [
+            ("CC=CC", 2),
+            ("C/C=C/C", 12),
+            (r"C/C=C\C", 22),
+            # The higher-priority substituent on the right is Cl, not F.
+            ("C/C=C(/F)Cl", 22),
+            (r"C/C=C(\F)Cl", 12),
+        ]:
+            graph = parse_smiles(smiles, seed=1)
+            assert (1, 2, order) in graph.bonds
+            assert parse_smiles(smiles, seed=2) == graph
+    finally:
+        chem.SetUseLegacyStereoPerception(previous)
+        _smiles_template.cache_clear()
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_atom_maps_preserve_ligand_order_and_stereochemistry(legacy):
+    chem = pytest.importorskip("rdkit.Chem")
+    previous = chem.GetUseLegacyStereoPerception()
+    _smiles_template.cache_clear()
+    try:
+        chem.SetUseLegacyStereoPerception(legacy)
+        mapped = "[CH3:5][C@H:4]([OH:2])[CH2:1][CH3:3]"
+        assert Ligand(smiles=mapped).heavy_atom_names == ("C", "C1", "O", "C2", "C3")
+        graph = parse_smiles(mapped, seed=42)
+        assert graph == parse_smiles("C[C@H](O)CC", seed=42)
+        assert graph != parse_smiles("C[C@@H](O)CC", seed=42)
+        # Two equivalent methyl groups cannot define a stereocentre.
+        plain = parse_smiles("CC(O)C", seed=42)
+        for label in ("CH", "C@H", "C@@H"):
+            symmetric = f"[CH3:1][{label}:2]([OH:3])[CH3:4]"
+            assert parse_smiles(symmetric, seed=42) == plain
+        assert parse_smiles("[F:1]/[CH:2]=[C:3](/[Cl:5])[Br:4]", seed=42) == parse_smiles(
+            "F/C=C(/Cl)Br", seed=42
+        )
+    finally:
+        chem.SetUseLegacyStereoPerception(previous)
+        _smiles_template.cache_clear()
+
+
+def test_only_unspecified_tetrahedral_stereo_is_resampled():
+    pytest.importorskip("rdkit")
+    smiles = "C/C=C/[C@H](F)C(Cl)Br"
+    graphs = [parse_smiles(smiles, seed) for seed in range(1, 17)]
+    assert all((1, 2, 12) in graph.bonds for graph in graphs)
+    fixed = graphs[0].atoms[3]
+    assert not fixed.achiral and all(graph.atoms[3] == fixed for graph in graphs)
+    opposite = parse_smiles(smiles.replace("@", "@@"), seed=1)
+    assert opposite.atoms[3].type_id != fixed.type_id
+    assert len({graph.atoms[5].type_id for graph in graphs}) == 2
+    assert parse_smiles(smiles, seed=1) == graphs[0]
 
 
 def test_long_chain_and_many_copies_share_one_query_in_json(tmp_path):
@@ -166,13 +246,50 @@ def test_same_entity_allows_file_aliases_but_rejects_conflicts(tmp_path):
 
 @pytest.mark.parametrize(
     "content, message",
-    [("", "Empty A3M"), (">q\nAC\n>hit\nA", "row 1 length"), (">q\nAA", "query sequence")],
+    [
+        ("", "Empty A3M"),
+        ("AC\n>q\nAC", "header"),
+        (">q\nAC\n>hit\nA", "row 1 length"),
+        (">q\nAA", "query sequence"),
+        (">q\nAxC", "query sequence.*uppercase"),
+        (">q\nACeeee", "query sequence.*uppercase"),
+        (">q\nA?C", "row 0.*invalid sequence character"),
+        (">q\nAC\n>hit\nA1C", "row 1.*invalid sequence character"),
+        (">q\nAC\n>hit\nA C", "row 1.*invalid sequence character"),
+        (">q\nAC\n>hit\nAéC", "row 1.*invalid sequence character"),
+    ],
 )
 def test_invalid_a3m(content, message, tmp_path):
     path = tmp_path / "bad.a3m"
     path.write_text(content)
     with pytest.raises(ValueError, match=message):
         load_alignments(Complex([Protein("AC", a3m=path)]))
+
+
+def test_paired_a3m_rejects_lowercase_query_insertions(tmp_path):
+    path = tmp_path / "pair.a3m"
+    path.write_text(">q\nACg\nGU\n>hit\nACgGU\n")
+    with pytest.raises(ValueError, match="query sequence.*uppercase"):
+        load_alignments(Complex([Protein("AC"), RNA("GU")], paired_a3m=path))
+
+
+def test_compact_a3m_handles_padding_wrapping_and_long_insertions(tmp_path):
+    path = tmp_path / "wrapped.a3m"
+    path.write_bytes(
+        ("# header\r\n>查询\r\nA.C\r\nD\x00>séquence\n.aAb.c-\nD" + "d" * 256).encode()
+    )
+    alignments = load_alignments(Complex([Protein("ACD", a3m=path)], paired_a3m=path))
+    rows = alignments.paired
+    assert rows is not None and rows is alignments.entities[0].rows
+    assert all(array.dtype == np.uint8 and not array.flags.writeable for array in rows)
+    assert rows.letters.tobytes() == b"ACDA-D"
+    assert rows.insertions.tolist() == [[0, 0, 0], [3, 2, 32]]
+    paired, unpaired, groups = sample_alignments(alignments)
+    for track in (paired, unpaired):
+        assert all(array.dtype == np.uint8 for array in track)
+        assert np.array_equal(track.letters, rows.letters)
+        assert np.array_equal(track.insertions, rows.insertions)
+    assert groups.dtype == np.int64
 
 
 def test_symmetric_entities_resolve_missing_alignment_independently(tmp_path):

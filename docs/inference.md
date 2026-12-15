@@ -90,6 +90,8 @@ You can combine presets and numeric codes as a comma-separated string (or pass a
 or sequence of values in Python). Under `spread="idp"`, sample indices `0, 1, 2, 3`
 use spread codes `37, 41, 45, 37`. When recomputing a specific index, pass the original
 `spread` schedule and `options` so the index resolves to the same setting.
+Use `oc2.parse_spread(["low", "idp"])` to expand the schedule into the tuple
+`(30, 37, 41, 45)` without loading a model.
 
 ### Reproducibility
 
@@ -101,12 +103,18 @@ ensemble command above) in a fresh process without computing earlier indices:
 second = model.predict(protein, seed=7, sample_index=1, spread="idp")
 ```
 
-Index `0` initializes its random stream from `seed` while accounting for CPU parameter
-initialization draws; every subsequent index derives an independent stream from NumPy's
-`SeedSequence([seed, sample_index])`. As a result, changing `num_samples`, breaking out
-of a `sample` loop early, or drawing random numbers between calls never shifts other
-samples. Note that a `Model` instance must be called sequentially; concurrent calls
-across threads are not supported.
+At index `0`, feature choices use the request seed and each rank starts
+its noise generator at `seed + rank`. No model initialization draws are
+consumed. For later indices, feature choices and CUDA noise use NumPy's
+`SeedSequence([seed, sample_index])`. PyTorch CPU noise uses a permutation
+of the combined sample index and process rank. For a fixed request seed and
+grid, each pair has a distinct 32-bit noise seed. A CPU request therefore
+supports up to `2**32 // sp_size**2` samples, with indices starting at zero.
+Larger requests raise an error before sampling. The single-process limit
+remains `2**32`. CUDA noise generation is unchanged.
+
+Changing `num_samples`, stopping early or drawing random numbers between calls
+leaves the other indices unchanged. Use each model sequentially from one thread.
 
 Record the following metadata alongside saved structures to keep runs reproducible:
 
@@ -115,11 +123,14 @@ Record the following metadata alongside saved structures to keep runs reproducib
   SHA-256 digest.
 - **Sampling settings:** Request `seed`, zero-based `sample_index`, the original
   `spread` argument (note that `summary()` logs only the resolved integer code for that
-  sample, such as `41` at index `1` of `"idp"`), and any `InferenceOptions`.
-- **Execution environment:** OC2, PyTorch, and NumPy versions, hardware model,
-  `compile` flag, and `sp_size`. Upgrading PyTorch can alter coordinates and
-  diagnostics even on the same CPU; bitwise equality across environments is not
-  guaranteed.
+  sample, such as `41` at index `1` of `"idp"`), and the effective
+  `prediction.sampling_options`. This frozen `InferenceOptions` object includes
+  defaults and can be passed directly as `options` when replaying a sample.
+  Use `dataclasses.asdict(prediction.sampling_options)` for JSON storage.
+- **Execution environment:** OC2 source revision or wheel digest, PyTorch and
+  NumPy versions, hardware model, `compile` flag and `sp_size`. Two builds with
+  the same package version can differ in CPU noise streams and bond diagnostics.
+  Keep the original build to reproduce earlier runs.
 
 ## Prediction outputs and mmCIF
 
@@ -159,6 +170,21 @@ Exported mmCIF files follow these conventions:
   connectivity and stereochemistry. Additional metadata is required for archival PDB
   deposition.
 
+For a `Protein`, `RNA` or `DNA` chain, `chain.residue_names` gives the residue
+names of one copy in sequence order. Each atom in that chain has
+`atom.res_name == chain.residue_names[atom.res_id - 1]`. For example,
+`oc2.Protein("G[MSE]A").residue_names` gives `("GLY", "MSE", "ALA")`.
+This property works before sampling and preserves modified residue names.
+
+Within each ligand chain, `prediction.atoms` and `prediction.coordinates` follow the
+heavy atoms of the original SMILES in RDKit input order. This includes every
+fragment in input order and skips hydrogen atoms, including explicit isotopes.
+Each copy has the same order. Check the names against `ligand.heavy_atom_names`
+before attaching coordinates to an input graph. For example,
+`oc2.Ligand(smiles="NCC#N").heavy_atom_names` gives `("N", "C", "C1", "N1")`.
+Canonicalizing a SMILES can change the order. Keep the original string for this
+correspondence.
+
 ### Reconstruction diagnostics
 
 Diagnostics are available as attributes on `prediction.metrics` and included in the
@@ -168,9 +194,19 @@ JSON-serializable dictionary returned by `prediction.summary()` alongside
 | Diagnostic | Description |
 | --- | --- |
 | `solve_loss` | Reconstruction objective value for the selected solver initialization. |
-| `valid_bonds_ratio` | Fraction of evaluated covalent bonds with lengths in `[1.0, 2.0]` Å (`0.0` if no bonds apply). |
+| `valid_bonds_ratio` | Fraction of unique covalent bonds with lengths in `[1.0, 2.0]` Å after copy assignment (`0.0` if no bonds apply). |
 | `symmetry` | Point-group family selected during coordinate reconstruction. |
 | `ca_rg` | Cα radius of gyration (Å) for single-chain targets with Cα atoms at `sym=1`; `None` otherwise. |
+
+For symmetric assemblies the solver reconciles atom assignments across connected
+bonds, including ring closures. It scores assignments by the sum of squared bond
+lengths. When copies overlap, this can favour an unrealistically short bond.
+At complex junctions where a joint cost table
+would exceed 2 MiB, it defers the choice to traceback. This can be approximate.
+The bond diagnostic always uses the final unrounded coordinates, counting each
+bond once per copy, including bonds across token boundaries. Non-finite geometry
+in occupied slots raises an error. The solver ignores padding and retries failed
+numerical initializations.
 
 If an exception aborts a `model.sample` loop, previously yielded `Prediction` objects
 remain valid. Once the underlying issue is resolved, you can request the failed
@@ -199,6 +235,15 @@ remember to quote bracketed sequences and SMILES in shell commands):
 | `K` | `[ALY]`, `[MLZ]`, `[MLY]`, `[M3L]` |
 | `L`, `M`, `C`, `P`, `Q` | `[NLE]` → `L`, `[MSE]` → `M`, `[CSO]` → `C`, `[HYP]` → `P`, `[PCA]` → `Q` |
 | `S`, `T`, `Y` | `[SEP]` → `S`, `[TPO]` → `T`, `[PTR]` → `Y` |
+
+Supply a single ASCII SMILES without an appended name or internal whitespace.
+OC2 ignores atom map numbers when assigning stereochemistry and building
+model features. The original SMILES and heavy-atom order are preserved.
+Specify stereochemistry when known. The sampler encodes explicit tetrahedral
+configurations and assigns E/Z by CIP priority in both RDKit stereo perception
+modes. Check the resulting coordinates for agreement with the input.
+Unspecified tetrahedral centres are sampled with
+the request's random stream. Unspecified double bonds remain unlabelled.
 
 ### Complexes and JSON input
 
@@ -240,9 +285,13 @@ single-row query alignment unless you opt in to [local MSA search](#local-msa-se
 
 Supplied A3M files must begin with a query sequence matching the target:
 
-- Use uppercase letters for the query and aligned residues, `-` for gaps, and lowercase
-  letters for insertions relative to the query; every row must have the same aligned
-  width once lowercase insertions are excluded.
+- Use uppercase ASCII letters for the query. Lowercase insertions in a query
+  are rejected for both paired and unpaired alignments. In hit rows, use
+  uppercase letters for aligned residues, `-` for gaps and lowercase letters
+  for insertions. Dots mark insertion padding. All rows must have the same
+  aligned width after removing lowercase letters and dots.
+- UTF-8 headers, wrapped rows, `#` comments and NUL separators are supported.
+  Internal whitespace and other unexpected sequence characters raise an error.
 - Each modified protein residue occupies one column using its canonical one-letter code
   from the table in [Targets and complexes](#targets-and-complexes).
 
@@ -277,9 +326,9 @@ Changing `step_stride`, `self_cond_iters`, or `compress_target` alters the denoi
 trajectory and resulting structures.
 
 `oc2.load_model(ckpt, device="cuda", compile=True, sp_size=1)` loads weights once into
-memory. When `ckpt` is omitted, OC2 looks for `oc2_params.pt` inside the installed
-`opencomplex2` package directory; pass an explicit path to load a checkpoint from your
-working directory. With `compile=True`, PyTorch compiles pivotal attention on first
+memory. When `ckpt` or the CLI's `--ckpt` is omitted, OC2 checks `OC2_CHECKPOINT`
+and then looks for `oc2_params.pt` inside the installed package if the variable
+is unset or empty. With `compile=True`, PyTorch compiles pivotal attention on first
 use, which requires a local C++ compiler and OpenMP toolchain; if unavailable, pass
 `compile=False` (or `--no-compile`) to run eagerly.
 
@@ -319,6 +368,8 @@ finally:
         dist.destroy_process_group()
 ```
 
+`model.sp_size` gives the width of the process grid. It is 1 for single-process
+inference. `model.is_master` identifies the process that receives predictions.
 Every rank must pass identical inputs, seeds, and options, step through the iterator in
 lockstep, and terminate together. Only rank `0` receives `Prediction` objects
 (`parallel_0000.cif` through `parallel_0002.cif`); all other ranks receive `None`. If

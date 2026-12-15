@@ -4,13 +4,14 @@ import inspect
 import json
 import subprocess
 import sys
+import weakref
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
 
-from opencomplex2 import solver
+from opencomplex2 import InferenceOptions, solver
 from opencomplex2._atoms import AtomSite, ChainInfo
 from opencomplex2.constants import DENSE_ATOMS, GEOM_DIM
 from opencomplex2.parallel import PairGrid
@@ -46,10 +47,17 @@ def _features():
     }
 
 
-def _reconstruct(features):
-    geometry = torch.ones((2, 2, GEOM_DIM))
+def _reconstruct(features, geometry=None):
+    if geometry is None:
+        geometry = torch.ones((2, 2, GEOM_DIM))
     return solver.reconstruct(
-        geometry, features, request_seed=7, sample_index=3, sp_size=1, spread=45
+        geometry,
+        features,
+        request_seed=7,
+        sample_index=3,
+        sp_size=1,
+        spread=45,
+        sampling_options=InferenceOptions(),
     )
 
 
@@ -60,7 +68,7 @@ def prediction(monkeypatch):
     dense[0, 0, 0] = torch.tensor([10, 11, 12])
     dense[1, 0, 1] = torch.tensor([13, 14, 15])
     dense[1, 0, 0] = torch.tensor([16, 17, 18])
-    monkeypatch.setattr(solver, "_solve", lambda *_: (dense, 0.125, "C"))
+    monkeypatch.setattr(solver, "_solve_single_start", lambda *_: (dense, 0.125))
     result = _reconstruct(_features())
     dense.zero_()
     return result
@@ -145,14 +153,14 @@ def test_assign_copies_before_export(monkeypatch):
     features["sym_multiplier"] = 2
     features["motif_bonds"] = [(0, 1, 0, 1)]
     dense = torch.zeros((2, 2, DENSE_ATOMS, 3))
-    dense[0, :, 0, 0] = torch.tensor([12.0, 1.0])
-    dense[1, :, 1, 0] = torch.tensor([2.0, 10.0])
-    monkeypatch.setattr(solver, "_solve", lambda *_: (dense, 0.0, "C"))
+    dense[0, :, 0, 0] = torch.tensor([-1.0, 1.0])
+    dense[1, :, 1, 0] = torch.tensor([2.0, -2.0])
+    monkeypatch.setattr(solver, "_solve_single_start", lambda *_: (dense, 0.0))
     result = _reconstruct(features)
     assert "".join(a.chain_id for a in result.atoms) == "AAABCCCD"
     assert result.metrics.valid_bonds_ratio == 1.0
     assert result.metrics.ca_rg is None
-    np.testing.assert_array_equal(result.coordinates[[1, 2, 5, 6], 0], [1, 2, 12, 10])
+    np.testing.assert_array_equal(result.coordinates[[1, 2, 5, 6], 0], [1, 2, -1, -2])
     assert "covale2 covale C ALA 3 C" in result.mmcif
     assert "C GLY 1 N" in result.mmcif
 
@@ -190,6 +198,69 @@ def test_converged_start_skips_remaining_random_draws(monkeypatch):
     assert np.all(result.coordinates == 5)
 
 
+@pytest.mark.parametrize("value", [torch.nan, torch.inf, -torch.inf])
+def test_nonfinite_geometry_is_rejected_only_for_occupied_slots(monkeypatch, value):
+    # Motif zero uses sparse slots 1 and 2. Its unused dense slots gather
+    # sparse slot zero before masking. Padding rows and columns are ignored.
+    geometry = torch.ones((3, 3, GEOM_DIM))
+    geometry[:, 0, :4] = value
+    geometry[2] = geometry[:, 2] = value
+    trial = Mock(return_value=(torch.zeros((2, 1, DENSE_ATOMS, 3)), 0.0))
+    monkeypatch.setattr(solver, "_solve_single_start", trial)
+    _reconstruct(_features(), geometry)
+    dense = trial.call_args.args[0]
+    assert torch.isfinite(dense).all()
+    assert torch.count_nonzero(dense[:, 0, 1]) == 0
+    geometry[1, 0, 7] = value  # Distance channel of occupied sparse slot 1.
+    with pytest.raises(ValueError, match="Non-finite geometry"):
+        _reconstruct(_features(), geometry)
+    assert trial.call_count == 1
+
+
+def test_nonfinite_tile_stops_peers_before_solver_collectives(monkeypatch):
+    features = _features()
+    features["grid"].mesh = Mock()
+
+    def reduce_validity(valid, *, op):
+        assert op == torch.distributed.ReduceOp.MIN
+        assert valid.item() == 1
+        valid.zero_()  # A different rank found an invalid occupied slot.
+
+    monkeypatch.setattr(solver.dist, "all_reduce", reduce_validity)
+    monkeypatch.setattr(solver, "_solve", lambda *_: pytest.fail("solver must not start"))
+    with pytest.raises(ValueError, match="Non-finite geometry"):
+        _reconstruct(features)
+
+
+@pytest.mark.parametrize("value", [torch.nan, torch.inf, -torch.inf])
+def test_nonfinite_start_is_skipped_even_if_its_loss_looks_best(monkeypatch, value):
+    bad = torch.zeros((2, 1, DENSE_ATOMS, 3))
+    bad[0, 0, 2, 0] = value
+    good = torch.ones_like(bad)
+    good[0, 0, 1, 0] = value  # Unused atom.
+    trial = Mock(side_effect=[(bad, 0.0), (good, value), (good, 0.5)])
+    monkeypatch.setattr(solver, "_solve_single_start", trial)
+    result = _reconstruct(_features())
+    assert trial.call_count == 3
+    assert result.metrics.solve_loss == 0.5
+    assert np.all(result.coordinates == 1)
+
+
+def test_retry_releases_failed_solver_tensors(monkeypatch):
+    buffers = []
+
+    def attempt(*args):
+        if not buffers:
+            scratch = torch.zeros_like(args[0])
+            buffers.append(weakref.ref(scratch))
+            raise solver._NonFiniteStart("non-finite loss")
+        assert buffers[0]() is None
+        return torch.zeros((2, 1, DENSE_ATOMS, 3)), 0.0
+
+    monkeypatch.setattr(solver, "_solve_single_start", attempt)
+    assert _reconstruct(_features()).metrics.solve_loss == 0.0
+
+
 def test_nan_starts_restore_precision_and_preserve_cause(monkeypatch):
     features = _features()
     features["achiral_mask"][0] = torch.nan
@@ -203,7 +274,9 @@ def test_nan_starts_restore_precision_and_preserve_cause(monkeypatch):
             pytest.raises(RuntimeError, match="All structure solver starts") as caught,
         ):
             _reconstruct(features)
+        assert isinstance(caught.value.__cause__, solver._NonFiniteStart)
         assert "NaN" in str(caught.value.__cause__)
+        assert caught.value.__cause__.__traceback__ is None
         assert torch.get_float32_matmul_precision() == "high"
         assert trial.call_count == 3
     finally:
@@ -244,7 +317,13 @@ def test_symmetric_solver_uses_float32_even_with_float64_default():
         try:
             torch.set_default_dtype(torch.float64)
             result = solver.reconstruct(
-                geometry, features, request_seed=11, sample_index=0, sp_size=1, spread=30
+                geometry,
+                features,
+                request_seed=11,
+                sample_index=0,
+                sp_size=1,
+                spread=30,
+                sampling_options=InferenceOptions(),
             )
             assert torch.get_default_dtype() == torch.float64
         finally:

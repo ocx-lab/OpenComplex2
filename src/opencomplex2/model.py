@@ -20,7 +20,6 @@ from .inputs import Complex, Target, freeze_target
 from .msa import Alignments, load_alignments
 from .network import OC2Denoiser, pivotal_attention_chunk
 from .options import (
-    DEFAULT_CHECKPOINT,
     DEFAULT_COMPILE,
     DEFAULT_DEVICE,
     DEFAULT_SAMPLES,
@@ -30,13 +29,15 @@ from .options import (
     InferenceOptions,
     SamplingPlan,
     Spread,
+    cpu_sample_limit,
+    default_checkpoint,
     parse_spread,
     validate_integer,
     validate_positive_int,
 )
 from .parallel import grid_device, setup_grid
 from .prediction import Prediction
-from .randomness import initialization_draws, preserve_randomness, sample_randomness
+from .randomness import preserve_randomness, sample_randomness
 from .solver import reconstruct
 
 __all__ = ["Model", "load_model"]
@@ -62,11 +63,14 @@ def check_model_inputs(ckpt: _Path, *, device: str, sp_size: int) -> tuple[Path,
             )
         if backend.index is not None and backend.index >= torch.cuda.device_count():
             raise ValueError(f"Device {backend} is unavailable. Check the visible CUDA devices")
+    else:
+        # torch.load accepts "cpu" as a storage location, but rejects "cpu:0".
+        backend = torch.device("cpu")
     return path, backend
 
 
 def load_model(
-    ckpt: _Path = DEFAULT_CHECKPOINT,
+    ckpt: _Path | None = None,
     *,
     device: str = DEFAULT_DEVICE,
     compile: bool = DEFAULT_COMPILE,
@@ -77,7 +81,7 @@ def load_model(
     Parameters
     ----------
     ckpt : str or path-like
-        Local weights. Defaults to `oc2_params.pt` in the package directory.
+        Local weights. Defaults to `OC2_CHECKPOINT`, then `oc2_params.pt` in the package.
     device : str
         PyTorch device, such as `"cuda"`, `"cuda:0"` or `"cpu"`.
     compile : bool
@@ -93,7 +97,9 @@ def load_model(
     """
     if not isinstance(compile, bool):
         raise TypeError("compile must be a boolean")
-    path, backend = check_model_inputs(ckpt, device=device, sp_size=sp_size)
+    path, backend = check_model_inputs(
+        default_checkpoint() if ckpt is None else ckpt, device=device, sp_size=sp_size
+    )
     if backend.type == "cuda" and backend.index is None:
         backend = torch.device("cuda", torch.cuda.current_device())
     mesh = setup_grid(backend, sp_size)
@@ -131,12 +137,16 @@ class Model:
         mesh: DeviceMesh | None,
     ) -> None:
         self._network = network
-        self._draws = initialization_draws(network)
         self._device = device
         self._compiled = compiled
         self._sp_size = sp_size
         self._mesh = mesh
         self._rank = dist.get_rank() if mesh is not None else 0
+
+    @property
+    def sp_size(self) -> int:
+        """Width of the sequence-parallel process grid, or one for local inference."""
+        return self._sp_size
 
     @property
     def is_master(self) -> bool:
@@ -161,7 +171,7 @@ class Model:
         seed : int
             Original request seed in [0, 2**32).
         sample_index : int
-            Zero-based index in the corresponding `sample` request.
+            Zero-based index. On CPU, use an index below `2**32 // sp_size**2`.
         spread : str, int or sequence
             Original preset, code or cycle. The index selects the active code.
         options : InferenceOptions, optional
@@ -175,6 +185,10 @@ class Model:
         validate_integer("sample_index", sample_index)
         if sample_index < 0:
             raise ValueError("sample_index must be zero or greater")
+        if self._device.type == "cpu" and sample_index >= cpu_sample_limit(self._sp_size):
+            raise ValueError(
+                f"CPU sample_index must be less than {cpu_sample_limit(self._sp_size)}"
+            )
         indices = range(sample_index, sample_index + 1)
         return next(self._request(target, indices, seed, spread, options))
 
@@ -196,7 +210,8 @@ class Model:
         target : Target
             One chain or an ordered `Complex`.
         num_samples : int
-            Positive sample count. Changing it leaves earlier samples unchanged.
+            Positive sample count, at most `2**32 // sp_size**2` on CPU.
+            Earlier samples stay unchanged.
         seed : int
             Request seed in [0, 2**32), shared by all ranks.
         spread : str, int or sequence
@@ -211,6 +226,8 @@ class Model:
             including workers that receive `None`.
         """
         validate_positive_int("num_samples", num_samples)
+        if self._device.type == "cpu" and num_samples > cpu_sample_limit(self._sp_size):
+            raise ValueError(f"CPU num_samples must be at most {cpu_sample_limit(self._sp_size)}")
         return self._request(target, range(num_samples), seed, spread, options)
 
     def _request(
@@ -234,7 +251,11 @@ class Model:
             # Exit all temporary contexts before handing the result to user code.
             with (
                 sample_randomness(
-                    plan.seed, index, self._rank, self._device, self._draws
+                    plan.seed,
+                    index,
+                    self._rank,
+                    self._device,
+                    world_size=self._sp_size**2,
                 ) as ligand_rng,
                 torch.inference_mode(False),
                 torch.autocast(self._device.type, enabled=False),
@@ -276,6 +297,7 @@ class Model:
                 sample_index=index,
                 sp_size=self._sp_size,
                 spread=spread,
+                sampling_options=plan.options,
             )
         except Exception as exc:
             context = f"Sample {index} failed during {stage}"
@@ -295,4 +317,6 @@ def _compilation_limits(compiled: bool) -> AbstractContextManager[Any]:
     from torch._dynamo import config
 
     # Different tile sizes can trigger recompilation. Keep this change local to diffusion.
-    return config.patch(cache_size_limit=max(config.cache_size_limit, 64))
+    limit = max(config.cache_size_limit, 64)
+    # The PyTorch 2.6 Linux CPU wheel omits the stub for the dynamically installed patch method.
+    return config.patch(cache_size_limit=limit)  # pyright: ignore[reportAttributeAccessIssue]

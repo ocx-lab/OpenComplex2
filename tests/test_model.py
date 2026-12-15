@@ -13,8 +13,11 @@ from torch import nn
 
 import opencomplex2 as oc2
 from opencomplex2 import model
-from opencomplex2.options import parse_spread
-from opencomplex2.randomness import initialization_draws, preserve_randomness, sample_randomness
+from opencomplex2.randomness import (
+    _cpu_seed,
+    preserve_randomness,
+    sample_randomness,
+)
 
 
 def _states():
@@ -60,14 +63,14 @@ def predictor(checkpoint, monkeypatch):
 
 
 @pytest.mark.parametrize("seed", [0, 42, 2**32 - 1])
-def test_first_index_matches_construction_order_and_rank_noise(seed):
+def test_first_index_seeds_rank_noise_directly(seed):
     device = torch.device("cpu")
     with preserve_randomness(device):
         for rank in (0, 3):
-            torch.default_generator.manual_seed(seed + rank)
-            layers = _small_network()
-            expected = torch.randn(5)
-            with sample_randomness(seed, 0, rank, device, initialization_draws(layers)) as ligand:
+            rng = torch.Generator(device=device).manual_seed(seed + rank)
+            expected = torch.randn(5, generator=rng)
+            with sample_randomness(seed, 0, rank, device, world_size=4) as ligand:
+                assert torch.initial_seed() == seed + rank
                 assert torch.equal(torch.randn(5), expected)
                 assert random.random() == random.Random(seed).random()
                 assert ligand.getrandbits(31) == random.Random(seed).getrandbits(31)
@@ -77,12 +80,109 @@ def test_first_index_matches_construction_order_and_rank_noise(seed):
 @pytest.mark.parametrize("index", [0, 1, 734])
 def test_feature_rng_shared_across_ranks_but_noise_differs(index):
     def draws(rank):
-        with sample_randomness(7, index, rank, torch.device("cpu"), ()) as ligand:
+        with sample_randomness(7, index, rank, torch.device("cpu"), world_size=4) as ligand:
             return random.random(), ligand.random(), np.random.rand(), torch.rand(1).item()
 
     a, b = draws(0), draws(1)
     assert a[:3] == b[:3]
     assert a[3] != b[3]
+
+
+def test_distinct_cpu_indices_for_previous_seed_collision(predictor):
+    target = oc2.Protein("AG")
+    a, b = (predictor.predict(target, seed=42, sample_index=i) for i in (1737, 43705))
+    assert a.mmcif != b.mmcif
+    assert not np.array_equal(a.coordinates, b.coordinates)
+    assert predictor.predict(target, seed=42, sample_index=1737).mmcif == a.mmcif
+
+
+@pytest.mark.parametrize("seed,world_size", [(0, 1), (42, 4), (2**32 - 1, 9)])
+def test_cpu_noise_seed_permutation(seed, world_size):
+    limit = 2**32 // world_size
+    indices = [*range(65536 // world_size), limit - 1]
+    seeds = {
+        _cpu_seed(seed, i, rank, world_size) % 2**32 for i in indices for rank in range(world_size)
+    }
+    assert len(seeds) == len(indices) * world_size
+    for rank in range(world_size):
+        assert _cpu_seed(seed, 0, rank, world_size) == seed + rank
+
+
+def test_serial_cpu_streams_unchanged():
+    indices = (0, 1, 1737, 43705, 2**32 - 1)
+    assert [_cpu_seed(42, i, 0, 1) for i in indices] == [
+        42,
+        3577447604,
+        1476011677,
+        2835491652,
+        683746547,
+    ]
+
+
+def test_parallel_noise_does_not_reuse_another_samples_tile():
+    def noise(index, rank):
+        with sample_randomness(42, index, rank, torch.device("cpu"), world_size=4):
+            return torch.randn(4, 4, 536)
+
+    before = _states()
+    a = noise(4400, 3)
+    assert not torch.equal(a, noise(4401, 0))
+    assert torch.equal(a, noise(4400, 3))
+    assert before == _states()
+
+
+@pytest.mark.parametrize("seed,index,rank", [(42, 197753838, 0), (2**32 - 1, 641351185, 1)])
+def test_parallel_permutation_skips_reserved_first_sample_seeds(seed, index, rank):
+    # Each counter initially maps to the seed reserved for sample zero, rank one.
+    initial = {_cpu_seed(seed, 0, r, 4) % 2**32 for r in range(4)}
+    assert _cpu_seed(seed, index, rank, 4) not in initial
+
+
+@pytest.mark.parametrize("width", [2, 3])
+def test_cpu_sample_limit_accounts_for_all_grid_ranks(predictor, monkeypatch, width):
+    monkeypatch.setattr(predictor, "_sp_size", width)
+    monkeypatch.setattr(predictor, "_rank", width**2 - 1)
+    limit = 2**32 // width**2
+    target = oc2.Protein("G")
+    with pytest.raises(ValueError, match="num_samples"):
+        predictor.sample(target, num_samples=limit + 1)
+    with pytest.raises(ValueError, match="sample_index"):
+        predictor.predict(target, sample_index=limit)
+
+    # Exercise the real request and generator without creating a process group.
+    with patch.object(predictor, "_compute", side_effect=lambda *_: torch.initial_seed()):
+        assert next(predictor.sample(target, num_samples=limit)) == 42 + width**2 - 1
+        assert predictor.predict(target, sample_index=limit - 1) == _cpu_seed(
+            42, limit - 1, width**2 - 1, width**2
+        )
+
+
+def test_cuda_stream_unchanged_without_device():
+    device = torch.device("cuda:0")
+    with (
+        patch("torch.random.fork_rng"),
+        patch("torch.cuda.device"),
+        patch("torch.cuda.manual_seed") as seed_cuda,
+    ):
+        with sample_randomness(42, 1737, 2, device, world_size=4):
+            words = np.random.SeedSequence([42, 1737]).generate_state(4)
+            seed_cuda.assert_called_once_with((int(words[0]) + (int(words[1]) << 32) + 2) % 2**64)
+
+
+def test_checkpoint_resolved_at_call_time(checkpoint, monkeypatch):
+    monkeypatch.setenv("OC2_CHECKPOINT", str(checkpoint))
+    assert oc2.load_model(device="cpu", compile=False).is_master
+    monkeypatch.setenv("OC2_CHECKPOINT", "missing.pt")
+    with pytest.raises(FileNotFoundError, match="missing.pt"):
+        oc2.load_model(device="cpu", compile=False)
+    assert oc2.load_model(checkpoint, device="cpu", compile=False).is_master
+
+
+def test_cpu_device_index_and_grid_size(checkpoint):
+    predictor = oc2.load_model(checkpoint, device="cpu:0", compile=False)
+    assert predictor.sp_size == 1
+    with pytest.raises(AttributeError):
+        predictor.sp_size = 2
 
 
 def test_only_one_load_and_strict_state_dict(checkpoint):
@@ -108,10 +208,23 @@ def test_missing_weights_and_invalid_grid(checkpoint):
         oc2.load_model(checkpoint, device="cpu", sp_size=2)
 
 
+@pytest.mark.parametrize("initial, expected", [(8, 64), (128, 128)])
+def test_compilation_limit_restored_after_failure(initial, expected):
+    from torch._dynamo import config
+
+    with config.patch(cache_size_limit=initial):
+        with pytest.raises(RuntimeError, match="interrupted"):
+            with model._compilation_limits(compiled=True):
+                assert config.cache_size_limit == expected
+                raise RuntimeError("interrupted")
+        assert config.cache_size_limit == initial
+
+
 @pytest.mark.parametrize(
     "options, error",
     [
         ({"num_samples": 0}, ValueError),
+        ({"num_samples": 2**32 + 1}, ValueError),
         ({"num_samples": True}, TypeError),
         ({"seed": -1}, ValueError),
         ({"seed": 2**32}, ValueError),
@@ -128,14 +241,17 @@ def test_invalid_sample_fails_before_iteration(predictor, options, error):
         predictor.sample(oc2.Protein("A", a3m="not-read.a3m"), **options)
 
 
-@pytest.mark.parametrize("index,error", [(-1, ValueError), (True, TypeError), (1.0, TypeError)])
+@pytest.mark.parametrize(
+    "index,error", [(-1, ValueError), (2**32, ValueError), (True, TypeError), (1.0, TypeError)]
+)
 def test_invalid_index_fails_before_reading_input(predictor, index, error):
     with pytest.raises(error, match="sample_index"):
         predictor.predict(oc2.Protein("A", a3m="not-read.a3m"), sample_index=index)
 
 
 def test_spread_and_options():
-    assert parse_spread(["Low Medium", "medium-high", 30, "static,idp"]) == (
+    assert "parse_spread" in oc2.__all__
+    assert oc2.parse_spread(["Low Medium", "medium-high", 30, "static,idp"]) == (
         32,
         37,
         30,
@@ -180,6 +296,15 @@ def test_paths_fixed_now_alignments_loaded_once_on_first_next(predictor, tmp_pat
         predictor.predict(target)
     with pytest.raises(FileNotFoundError):
         next(predictor.sample(oc2.Protein("AG", a3m="missing.a3m")))
+
+
+def test_predictions_record_effective_options(predictor):
+    target = oc2.Protein("AG")
+    assert predictor.predict(target).sampling_options == oc2.InferenceOptions()
+    options = oc2.InferenceOptions(self_cond_iters=2, step_stride=750, chunk_size=4)
+    sample = next(predictor.sample(target, options=options))
+    assert sample.sampling_options == options
+    assert "sampling_options" not in sample.summary()
 
 
 def test_batch_prefix_and_direct_index_after_unrelated_calls(predictor):

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
+import re
 import tempfile
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import Path
 from typing import NamedTuple, TypeVar, cast
 
@@ -63,22 +66,32 @@ def _write_a3m_atomic(path: Path, query: str, hits: Sequence[tuple[str, str]]) -
             tmp_path.unlink(missing_ok=True)
 
 
-def _a3m_records(path: Path, raw: bytes) -> list[tuple[str, str]]:
-    """Read (header, sequence) records from an A3M file."""
+def _a3m_records(path: Path, raw: bytes) -> Iterator[tuple[str, str]]:
+    """Yield one UTF-8 header and wrapped ASCII sequence at a time."""
+    header = None
+    parts: list[str] = []
+    index = -1
     try:
-        content = raw.decode("utf-8")
+        for line in io.BytesIO(raw.replace(b"\x00", b"\n").replace(b"\r", b"\n")):
+            text = line.strip(b" \t\n").decode("utf-8")
+            if not text or text.startswith("#"):
+                continue
+            if text.startswith(">"):
+                if header is not None:
+                    yield header, "".join(parts)
+                header = text[1:].strip()
+                parts.clear()
+                index += 1
+            elif header is None:
+                raise ValueError(f"A3M {path} expected a header before the first sequence")
+            elif re.search(r"[^A-Za-z.-]", text):
+                raise ValueError(f"A3M {path} row {index} contains an invalid sequence character")
+            else:
+                parts.append(text.replace(".", ""))  # Gaps in insertion columns
     except UnicodeDecodeError as exc:
         raise ValueError(f"A3M {path} must contain UTF-8 text") from exc
-    records: list[tuple[str, list[str]]] = []
-    for line in content.replace("\x00", "\n").splitlines():
-        text = line.strip()
-        if not text or text.startswith("#"):
-            continue
-        if text.startswith(">"):
-            records.append((text[1:].strip(), []))
-        elif records:
-            records[-1][1].append(text)
-    return [(header, "".join(parts)) for header, parts in records]
+    if header is not None:
+        yield header, "".join(parts)
 
 
 class MSASearch:
@@ -184,7 +197,8 @@ class MSASearch:
             with FileLock(str(path) + ".lock"):
                 if not path.is_file():
                     inputs = [
-                        (sequence, _a3m_records(source, raw)[1:]) for sequence, source, raw in files
+                        (sequence, islice(_a3m_records(source, raw), 1, None))
+                        for sequence, source, raw in files
                     ]
                     hits = paired_hits(inputs, self.msa_path, seed=int(path.stem[-8:], 16))
                     _write_a3m_atomic(path, query, hits)
@@ -240,28 +254,33 @@ class _Rows(NamedTuple):
 
 def _parse_a3m(path: Path, raw: bytes, width: int) -> _Rows:
     """Decode [row, column] letters and clipped insertions shared by adjacent sites."""
-    sequences = _a3m_records(path, raw)
-    if not sequences:
+    letters, insertions = bytearray(), bytearray()
+    no_insertions = bytes(width)
+    for index, (_, sequence) in enumerate(_a3m_records(path, raw)):
+        codes = np.frombuffer(sequence.encode("ascii"), dtype=np.uint8)
+        # Validated characters below 'a' are aligned letters or '-'.
+        aligned = codes < ord("a")
+        length = np.count_nonzero(aligned)
+        if index == 0 and length != len(codes):
+            raise ValueError(
+                f"A3M {path} query sequence must use uppercase letters without insertions"
+            )
+        if length != width:
+            raise ValueError(f"A3M {path} row {index} length {length} != expected {width}")
+        letters.extend(codes[aligned])
+        if len(codes) == width:
+            insertions.extend(no_insertions)
+        else:
+            # Keep wide integers until clipping, even for very long insertion runs.
+            gaps = np.diff(np.flatnonzero(aligned), prepend=-1, append=len(codes)) - 1
+            counts = np.minimum(gaps[:-1] + gaps[1:], _MAX_INSERTIONS)
+            insertions.extend(counts.astype(np.uint8))
+    if not letters:
         raise ValueError(f"Empty A3M file: {path}")
-
-    letters, insertions = [], []
-    for index, (_, sequence) in enumerate(sequences):
-        aligned, gaps, count = [], [], 0
-        for char in sequence:
-            if char == "-" or "A" <= char <= "Z":
-                aligned.append(ord(char))
-                gaps.append(min(count, _MAX_INSERTIONS))
-                count = 0
-            elif index > 0 and "a" <= char <= "z":
-                count += 1
-        if len(aligned) != width:
-            raise ValueError(f"A3M {path} row {index} length {len(aligned)} != expected {width}")
-        gaps.append(min(count, _MAX_INSERTIONS))
-        letters.append(aligned)
-        insertions.append(
-            [min(a + b, _MAX_INSERTIONS) for a, b in zip(gaps, gaps[1:], strict=False)]
-        )
-    rows = _Rows(np.asarray(letters, dtype=np.int64), np.asarray(insertions, dtype=np.int64))
+    rows = _Rows(
+        np.frombuffer(letters, dtype=np.uint8).reshape(-1, width),
+        np.frombuffer(insertions, dtype=np.uint8).reshape(-1, width),
+    )
     for array in rows:
         array.flags.writeable = False
     return rows
@@ -374,9 +393,9 @@ def _sample_hits(count: int) -> np.ndarray:
 def sample_alignments(alignments: Alignments) -> tuple[Track, Track, np.ndarray]:
     """Build paired and unpaired tracks plus unpaired attention group IDs."""
     width = alignments.entities[-1].columns.stop
-    query = np.full(width, ord("."), dtype=np.int64)
+    query = np.full(width, ord("."), dtype=np.uint8)
     query_mask = np.zeros_like(query)
-    group_ids = np.zeros_like(query)
+    group_ids = np.zeros(width, dtype=np.int64)
     group = 0
     unpaired_hits = []
     for entity in alignments.entities:
@@ -398,7 +417,7 @@ def sample_alignments(alignments: Alignments) -> tuple[Track, Track, np.ndarray]
             )
 
     def with_query(count: int) -> Track:
-        letters = np.full((count, width), ord("."), dtype=np.int64)
+        letters = np.full((count, width), ord("."), dtype=np.uint8)
         matches = np.zeros_like(letters)
         letters[0], matches[0] = query, query_mask
         return Track(letters, np.zeros_like(letters), matches)

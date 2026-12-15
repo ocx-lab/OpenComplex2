@@ -9,7 +9,7 @@ from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
 from typing import ClassVar, TypeAlias
 
-from .chemistry import describe_polymer
+from .chemistry import describe_polymer, ligand_atom_names, validate_smiles_text
 from .options import DEFAULT_SYMMETRY, validate_positive_int
 
 __all__ = ["DNA", "RNA", "Chain", "Complex", "Ligand", "Protein", "Target"]
@@ -35,15 +35,32 @@ def _nonempty(name: str, text: str) -> str:
 
 
 def _sequence(kind: str, sequence: str, cyclic: bool = False) -> str:
-    sequence = _nonempty(f"{kind} sequence", sequence).upper()
+    sequence = _nonempty(f"{kind} sequence", sequence)
+    if not sequence.isascii():
+        raise ValueError(f"Expected ASCII {kind} residue codes")
+    sequence = sequence.upper()
     residues, _ = describe_polymer(kind, sequence)
     if cyclic and len(residues) < 3:
         raise ValueError("Cyclic proteins require at least 3 residues")
     return sequence
 
 
+class _Polymer:
+    kind: ClassVar[str]
+    sequence: str
+
+    @property
+    def residue_names(self) -> tuple[str, ...]:
+        """Prediction residue names for one copy, in sequence order.
+
+        For an atom in this chain, residue_names[atom.res_id - 1] matches
+        atom.res_name. Modified residues retain their CCD names.
+        """
+        return describe_polymer(self.kind, self.sequence)[0]
+
+
 @dataclass(frozen=True)
-class Protein:
+class Protein(_Polymer):
     """Protein sequence with optional [CCD] residues and head-to-tail cyclization."""
 
     kind: ClassVar[str] = "protein"
@@ -62,7 +79,7 @@ class Protein:
 
 
 @dataclass(frozen=True)
-class RNA:
+class RNA(_Polymer):
     """RNA sequence with an optional unpaired A3M."""
 
     kind: ClassVar[str] = "rna"
@@ -78,7 +95,7 @@ class RNA:
 
 
 @dataclass(frozen=True)
-class DNA:
+class DNA(_Polymer):
     """DNA sequence. DNA does not contribute columns to the paired A3M."""
 
     kind: ClassVar[str] = "dna"
@@ -101,7 +118,18 @@ class Ligand:
 
     def __post_init__(self) -> None:
         validate_positive_int("copies", self.copies)
-        object.__setattr__(self, "smiles", _nonempty("smiles", self.smiles))
+        smiles = _nonempty("smiles", self.smiles)
+        validate_smiles_text(smiles)
+        object.__setattr__(self, "smiles", smiles)
+
+    @property
+    def heavy_atom_names(self) -> tuple[str, ...]:
+        """Prediction atom names for one copy, in input SMILES heavy-atom order.
+
+        Includes all fragments and excludes hydrogens. Reading this property
+        requires RDKit and performs no sampling.
+        """
+        return ligand_atom_names(self.smiles)
 
 
 Chain: TypeAlias = Protein | RNA | DNA | Ligand

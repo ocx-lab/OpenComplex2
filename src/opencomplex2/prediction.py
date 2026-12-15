@@ -13,6 +13,7 @@ from numpy.typing import NDArray
 from ._atoms import Atom, AtomSite, ChainInfo
 from .chemistry import RES_TO_ID
 from .mmcif import chain_id, mmcif_lines
+from .options import InferenceOptions
 
 __all__ = ["Atom", "Metrics", "Prediction", "PredictionSummary"]
 
@@ -22,8 +23,9 @@ class Metrics:
     """Reconstruction diagnostics.
 
     The selected solver start determines solve_loss and the point group
-    family (symmetry). The fraction of counted bonds with lengths in [1, 2] Å
-    is valid_bonds_ratio, or zero if none were counted. For a single chain,
+    family (symmetry). The fraction of unique covalent bonds with lengths
+    in [1, 2] Å after copy assignment is valid_bonds_ratio, or zero if no
+    bonds were counted. For a single chain,
     ca_rg gives the Cα radius of gyration in Å when available.
     """
 
@@ -57,10 +59,13 @@ class Prediction:
         Request seed and zero-based sample index for recomputation.
     sp_size, spread, n_tokens : int
         Parallel grid width, active spread code and token count for this sample.
+    sampling_options : InferenceOptions
+        Options used by the sampler, including defaults.
     metrics : Metrics
         Reconstruction diagnostics for the selected solver start.
     atoms : tuple of Atom
-        Atom identities in mmCIF row order.
+        Atom identities in mmCIF row order. Each ligand chain follows the
+        input SMILES heavy-atom order given by `Ligand.heavy_atom_names`.
     coordinates : ndarray
         Read-only float32 array of shape (n_atoms, 3) in Å before rounding.
         Row `i` describes `atoms[i]` and corresponds to mmCIF atom site `i + 1`.
@@ -71,6 +76,7 @@ class Prediction:
     sp_size: int
     spread: int
     n_tokens: int
+    sampling_options: InferenceOptions
     metrics: Metrics
     atoms: tuple[Atom, ...]
     coordinates: NDArray[np.float32]
@@ -92,6 +98,7 @@ class Prediction:
         atoms: tuple[Atom, ...],
         coordinates: NDArray[np.float32],
         chains: tuple[ChainInfo, ...],
+        sampling_options: InferenceOptions,
     ) -> Prediction:
         result = object.__new__(cls)
         coordinates.setflags(write=False)
@@ -100,6 +107,7 @@ class Prediction:
         object.__setattr__(result, "sp_size", sp_size)
         object.__setattr__(result, "spread", spread)
         object.__setattr__(result, "n_tokens", n_tokens)
+        object.__setattr__(result, "sampling_options", sampling_options)
         object.__setattr__(result, "metrics", metrics)
         object.__setattr__(result, "atoms", atoms)
         object.__setattr__(result, "coordinates", coordinates)

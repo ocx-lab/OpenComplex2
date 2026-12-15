@@ -5,7 +5,7 @@ import random
 import torch
 
 from opencomplex2.constants import GEOM_DIM, NUM_SLOTS
-from opencomplex2.diffusion import sample_geometry
+from opencomplex2.diffusion import _mask_geometry_, sample_geometry
 from opencomplex2.features import prepare_features
 from opencomplex2.inputs import RNA, Complex, Protein
 from opencomplex2.msa import load_alignments
@@ -113,3 +113,49 @@ def test_diffusion_masks_and_noise_draws_with_self_conditioning():
     assert slots[0, ..., :3].count_nonzero() == 0
     assert slots[0, ..., 3].count_nonzero() > 0
     assert slots[:, features["sparse_exists"] == 0].count_nonzero() == 0
+
+
+def test_nonfinite_unused_channels_do_not_corrupt_later_diffusion_steps():
+    target = Complex([Protein("AG"), RNA("C")])
+    features = prepare_features(
+        target,
+        alignments=load_alignments(target),
+        compress_target=None,
+        device=torch.device("cpu"),
+        smiles_rng=random.Random(7),
+        mesh=None,
+    )
+    features["achiral_mask"][0] = 1
+    unused = int((features["sparse_exists"][1] == 0).nonzero()[0].item())
+    used = int((features["sparse_exists"][1] != 0).nonzero()[0].item())
+    options = InferenceOptions(step_stride=10000, self_cond_iters=2)
+    calls = 0
+
+    def inject(_model, _inputs, output):
+        nonlocal calls
+        calls += 1
+        if calls == options.self_cond_iters:
+            slots = output.view(3, 3, NUM_SLOTS, 4)
+            slots[1, 1, unused, 0] = torch.nan
+            slots[1, 1, unused, 3] = -torch.inf
+            slots[0, 1, used, 1] = torch.inf
+
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(9)
+        model = OC2Denoiser(c_z=64, num_blocks=2, msa_blocks=1).eval()
+        torch.default_generator.manual_seed(7)
+        baseline = sample_geometry(model, features, spread=30, options=options)
+        torch.default_generator.manual_seed(7)
+        with model.register_forward_hook(inject):
+            result = sample_geometry(model, features, spread=30, options=options)
+    assert calls == 2 * options.self_cond_iters
+    assert torch.equal(result, baseline)
+
+    # Occupied distances (even on achiral rows) and oriented coordinates
+    # must still reach the solver's non-finite input check.
+    slots = result.view(3, 3, NUM_SLOTS, 4)
+    slots[0, 1, used, 3] = torch.nan
+    slots[1, 1, used, 0] = torch.inf
+    _mask_geometry_(result, features)
+    assert torch.isnan(slots[0, 1, used, 3])
+    assert torch.isinf(slots[1, 1, used, 0])

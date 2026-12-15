@@ -20,6 +20,7 @@ from opencomplex2._atoms import ChainInfo
 @pytest.fixture
 def loader(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OC2_CHECKPOINT", raising=False)
     model = Mock(spec=oc2.Model, is_master=True)
     model.sample.return_value = iter(())
     load = Mock(return_value=model)
@@ -29,6 +30,7 @@ def loader(monkeypatch, tmp_path):
 
 def _prediction(index, spread, radius=None):
     return oc2.Prediction._create(
+        sampling_options=oc2.InferenceOptions(),
         request_seed=42,
         sample_index=index,
         sp_size=1,
@@ -39,6 +41,14 @@ def _prediction(index, spread, radius=None):
         coordinates=np.array([[index, 0, 0]], dtype=np.float32),
         chains=(ChainInfo(1, "protein", ("GLY",), False),),
     )
+
+
+def test_checkpoint_environment_and_override(loader, monkeypatch):
+    monkeypatch.setenv("OC2_CHECKPOINT", "shared.pt")
+    cli.main(["--protein", "G"])
+    assert loader.call_args.args[0] == Path("shared.pt")
+    cli.main(["--protein", "G", "--ckpt", "explicit.pt"])
+    assert loader.call_args.args[0] == Path("explicit.pt")
 
 
 def test_defaults_and_overwrite(loader, capsys):
@@ -160,6 +170,7 @@ def test_worker_advances_every_sample_without_output(loader, capsys):
         ("", "at least one chain"),
         ("--protein AG --seed -1", "seed"),
         ("--protein AG --num-samples 0", "num_samples"),
+        ("--protein AG --device cpu:0 --sp-size 2 --num-samples 1073741825", "num_samples"),
         ("--protein AG --online-qkv", "chunk_size"),
         ("--protein AG --spread unknown", "Unknown spread"),
         ("--input-json missing.json", "missing.json"),

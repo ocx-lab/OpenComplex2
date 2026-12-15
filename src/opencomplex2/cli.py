@@ -21,6 +21,8 @@ from .options import (
     DEFAULT_SYMMETRY,
     SPREAD_PRESETS,
     InferenceOptions,
+    cpu_sample_limit,
+    default_checkpoint,
     parse_spread,
     validate_positive_int,
     validate_seed,
@@ -92,8 +94,8 @@ def _parser() -> argparse.ArgumentParser:
         "--ckpt",
         type=Path,
         metavar="FILE",
-        default=DEFAULT_CHECKPOINT,
-        help=f"Weights (default: {DEFAULT_CHECKPOINT.name} in the package).",
+        default=default_checkpoint(),
+        help=f"Weights (defaults to OC2_CHECKPOINT, then {DEFAULT_CHECKPOINT.name} in the package).",
     )
     files.add_argument(
         "--out-dir",
@@ -253,6 +255,8 @@ def _validate_request(args: argparse.Namespace) -> tuple[Complex, InferenceOptio
     # Reject invalid requests before allocating the model.
     validate_positive_int("num_samples", args.num_samples)
     validate_positive_int("sp_size", args.sp_size)
+    if args.device.partition(":")[0] == "cpu" and args.num_samples > cpu_sample_limit(args.sp_size):
+        raise ValueError(f"CPU num_samples must be at most {cpu_sample_limit(args.sp_size)}")
     validate_seed(args.seed)
     parse_spread(args.spread)
     if args.msa_enabled and args.msa_path is None:

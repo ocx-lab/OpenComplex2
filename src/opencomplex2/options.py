@@ -1,11 +1,12 @@
 """Sampling controls shared by the Python and command-line interfaces."""
 
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeAlias
 
-__all__ = ["InferenceOptions"]
+__all__ = ["InferenceOptions", "parse_spread"]
 
 Spread: TypeAlias = str | int | Sequence[str | int]
 DEFAULT_CACHE_SUBDIR = "a3m"
@@ -31,6 +32,11 @@ SPREAD_PRESETS = {
 ACTIVE_SPREADS = {c for codes in SPREAD_PRESETS.values() for c in codes}
 
 
+def default_checkpoint() -> Path:
+    """Read the optional environment override when a request is made."""
+    return Path(os.getenv("OC2_CHECKPOINT") or DEFAULT_CHECKPOINT)
+
+
 def validate_integer(name: str, value: int) -> None:
     if type(value) is not int:
         raise TypeError(f"{name} must be an integer")
@@ -40,6 +46,11 @@ def validate_seed(seed: int) -> None:
     validate_integer("seed", seed)
     if not 0 <= seed < 2**32:
         raise ValueError("seed must be in [0, 2**32) for NumPy sampling")
+
+
+def cpu_sample_limit(sp_size: int) -> int:
+    """Every sample needs one distinct CPU noise seed per process in the square grid."""
+    return 2**32 // (sp_size**2)
 
 
 def validate_positive_int(name: str, value: int) -> None:

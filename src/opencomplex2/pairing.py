@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -45,7 +45,7 @@ def _species_ids(raw: bytes, lineages: np.ndarray, rng: random.Random) -> list[i
 
 
 def paired_hits(
-    inputs: Sequence[tuple[str, list[tuple[str, str]]]],
+    inputs: Sequence[tuple[str, Iterable[tuple[str, str]]]],
     db_dir: Path,
     *,
     seed: int,

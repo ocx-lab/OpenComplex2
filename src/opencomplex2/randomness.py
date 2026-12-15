@@ -1,49 +1,40 @@
-"""Isolate each sample and reproduce the initial denoiser RNG consumption."""
+"""Isolate feature and noise streams for each sample."""
 
 from __future__ import annotations
 
 import random
 from collections.abc import Iterator
 from contextlib import contextmanager
-from functools import lru_cache
 
 import numpy as np
 import torch
-from torch import nn
 
 
-@lru_cache(maxsize=8)
-def _after_initialization(seed: int, draws: tuple[tuple[str, int], ...]) -> torch.Tensor:
-    """Advance a private CPU generator as if OC2 had just been constructed.
-
-    Index zero includes the CPU draws used to initialize the network, even
-    though loading the checkpoint replaces all parameters.
-    Use one scratch buffer and cache only the resulting generator state.
-    """
-    rng = torch.Generator(device="cpu").manual_seed(seed)
-    buffer = torch.empty(
-        max((size for _, size in draws), default=0), dtype=torch.float32, device="cpu"
-    )
-    for distribution, size in draws:
-        if distribution == "normal":
-            buffer[:size].normal_(generator=rng)
-        else:
-            # The bounds of Linear's uniform initialization do not affect RNG consumption.
-            buffer[:size].uniform_(generator=rng)
-    return rng.get_state()
+def _mix32(value: int) -> int:
+    """Permute a 32-bit word using the reversible MurmurHash3 finalizer."""
+    value = ((value ^ (value >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
+    value = ((value ^ (value >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
+    return value ^ (value >> 16)
 
 
-def initialization_draws(model: nn.Module) -> tuple[tuple[str, int], ...]:
-    """Only Linear and Embedding consume randomness, in registration order."""
-    draws = []
-    for layer in model.modules():
-        if isinstance(layer, nn.Linear):
-            draws.append(("uniform", layer.weight.numel()))
-            if layer.bias is not None:
-                draws.append(("uniform", layer.bias.numel()))
-        elif isinstance(layer, nn.Embedding):
-            draws.append(("normal", layer.weight.numel()))
-    return tuple(draws)
+def _cpu_seed(seed: int, index: int, rank: int, world_size: int) -> int:
+    """Assign seeds with distinct low 32 bits to all (sample, rank) pairs in a request."""
+    if not 0 <= rank < world_size or not 0 <= index < 2**32 // world_size:
+        raise ValueError("CPU sample and rank must fit the 32-bit seed space")
+    if index == 0:
+        return seed + rank
+
+    # Mix the rank *before* permuting. Adding it afterwards can reuse another
+    # sample's noise on a different rank. The serial permutation stays unchanged.
+    slot = index * world_size + rank
+    key = _mix32(seed) ^ seed
+    while True:
+        candidate = _mix32(slot ^ seed) ^ key
+        # Index zero reserves seed + rank (including wraparound). Follow the
+        # permutation through reserved slots to keep the remaining map bijective.
+        slot = (candidate - seed) & 0xFFFFFFFF
+        if slot >= world_size:
+            return candidate
 
 
 @contextmanager
@@ -66,13 +57,10 @@ def sample_randomness(
     index: int,
     rank: int,
     device: torch.device,
-    draws: tuple[tuple[str, int], ...],
+    *,
+    world_size: int,
 ) -> Iterator[random.Random]:
-    """Seed feature choices identically across ranks and noise separately per tile.
-
-    Index zero accounts for CPU parameter initialization.
-    Later indices start independent streams, without replaying earlier computations.
-    """
+    """Share feature choices across ranks and seed each noise tile directly."""
     with preserve_randomness(device):
         if index == 0:
             sample_seed = seed
@@ -84,13 +72,9 @@ def sample_randomness(
             np.random.seed(words)
 
         random.seed(sample_seed)
-        tile_seed = (sample_seed + rank) % 2**64
         if device.type == "cuda":
-            # Construction consumed CPU draws only. Diffusion and the solver draw on CUDA.
             with torch.cuda.device(device):
-                torch.cuda.manual_seed(tile_seed)
-        elif index == 0:
-            torch.set_rng_state(_after_initialization(tile_seed, draws))
+                torch.cuda.manual_seed((sample_seed + rank) % 2**64)
         else:
-            torch.default_generator.manual_seed(tile_seed)
+            torch.default_generator.manual_seed(_cpu_seed(seed, index, rank, world_size))
         yield random.Random(sample_seed)

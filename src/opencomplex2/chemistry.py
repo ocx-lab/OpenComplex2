@@ -198,8 +198,14 @@ def modified_template(name: str) -> _ModifiedTemplate:
     return _ModifiedTemplate(graph, head=loc["N"], tail=loc["C"])
 
 
-@lru_cache(maxsize=32)
-def _smiles_template(smiles: str) -> tuple[Mol, _AtomGraph | None]:
+def validate_smiles_text(smiles: str) -> None:
+    """Reject trailing names or controls that RDKit could silently ignore."""
+    if not smiles or not smiles.isascii() or not smiles.isprintable() or " " in smiles:
+        raise ValueError("Expected one SMILES string without whitespace or extra text")
+
+
+def _read_smiles(smiles: str) -> Mol:
+    validate_smiles_text(smiles)
     try:
         from rdkit import Chem, rdBase
     except ImportError as exc:
@@ -210,7 +216,12 @@ def _smiles_template(smiles: str) -> tuple[Mol, _AtomGraph | None]:
         mol = Chem.MolFromSmiles(smiles, sanitize=False)
     if mol is None:
         raise ValueError("Invalid ligand SMILES")
+    # Atom maps label input rows. They must not break chemical symmetry or
+    # affect RDKit's ligand priorities when it assigns tetrahedral stereo.
+    for atom in mol.GetAtoms():
+        atom.SetAtomMapNum(0)
     Chem.SanitizeMol(mol)
+    Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
     heavy = [a.GetAtomicNum() for a in mol.GetAtoms() if a.GetAtomicNum() != 1]
     if not heavy or 0 in heavy:
         raise ValueError("SMILES must contain heavy atoms without wildcards (*)")
@@ -224,6 +235,33 @@ def _smiles_template(smiles: str) -> tuple[Mol, _AtomGraph | None]:
     for bond in mol.GetBonds():
         if bond.GetBondType() not in allowed:
             raise ValueError(f"Unsupported SMILES bond type {bond.GetBondType()}")
+    return mol
+
+
+def _heavy_atom_names(mol: Mol) -> tuple[str, ...]:
+    """Names follow the input graph, restarting element counters for each chain."""
+    counts: dict[str, int] = {}
+    names = []
+    for atom in mol.GetAtoms():
+        if atom.GetAtomicNum() == 1:
+            continue
+        element = atom.GetSymbol()
+        index = counts.get(element, 0)
+        names.append(f"{element}{index}" if index else element)
+        counts[element] = index + 1
+    return tuple(names)
+
+
+def ligand_atom_names(smiles: str) -> tuple[str, ...]:
+    """Read the heavy-atom order without generating a conformer."""
+    return _heavy_atom_names(_read_smiles(smiles))
+
+
+@lru_cache(maxsize=32)
+def _smiles_template(smiles: str) -> tuple[Mol, _AtomGraph | None]:
+    mol = _read_smiles(smiles)
+    from rdkit import Chem
+
     unassigned = any(
         s.type == Chem.StereoType.Atom_Tetrahedral and s.specified != Chem.StereoSpecified.Specified
         for s in Chem.FindPotentialStereo(mol)
@@ -241,7 +279,7 @@ def _embed_smiles(mol: Mol, seed: int) -> _AtomGraph:
     from rdkit import Chem
     from rdkit.Chem.rdDistGeom import EmbedMultipleConfs, ETKDGv3
     from rdkit.Chem.rdForceFieldHelpers import UFFOptimizeMoleculeConfs
-    from rdkit.Chem.rdmolops import AddHs, AssignStereochemistryFrom3D, RemoveHs
+    from rdkit.Chem.rdmolops import AddHs, AssignAtomChiralTagsFromStructure, RemoveHs
 
     mol = AddHs(mol)
     etkdg = ETKDGv3()
@@ -251,23 +289,37 @@ def _embed_smiles(mol: Mol, seed: int) -> _AtomGraph:
     UFFOptimizeMoleculeConfs(mol, numThreads=1)
     mol = RemoveHs(mol)
     Chem.Kekulize(mol)
-    AssignStereochemistryFrom3D(mol, replaceExistingTags=False)
+    # Infer only atom chirality from the conformer. An unspecified double bond
+    # must stay unspecified even if embedding happens to favour one isomer.
+    AssignAtomChiralTagsFromStructure(mol, replaceExistingTags=False)
+    Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
     centres = dict(Chem.FindMolChiralCenters(mol))
 
-    old_to_new, elem_counts, atoms_out = {}, {}, []
-    for a in mol.GetAtoms():
-        if a.GetAtomicNum() == 1:
-            continue
-        elem = a.GetSymbol()
+    old_to_new, atoms_out = {}, []
+    heavy = (a for a in mol.GetAtoms() if a.GetAtomicNum() != 1)
+    for a, name in zip(heavy, _heavy_atom_names(mol), strict=True):
         old_to_new[a.GetIdx()] = len(atoms_out)
-        cnt = elem_counts.get(elem, 0)
-        elem_counts[elem] = cnt + 1
-        name = elem if cnt == 0 else f"{elem}{cnt}"
         tag = centres.get(a.GetIdx(), "n").lower()
         type_id = _atom_type_id(a.GetAtomicNum(), tag)
-        atoms_out.append(_AtomTokenSpec(name, elem.upper(), type_id, achiral=tag == "n"))
+        atoms_out.append(_AtomTokenSpec(name, a.GetSymbol().upper(), type_id, achiral=tag == "n"))
 
-    stereo_map = {Chem.rdchem.BondStereo.STEREOE: 10, Chem.rdchem.BondStereo.STEREOZ: 20}
+    # RDKit may report cis/trans relative to the stored neighbours. Their
+    # priorities can differ on the two ends, so only CIP labels give E/Z.
+    specified = [
+        b.GetIdx()
+        for b in mol.GetBonds()
+        if b.GetBondType() == Chem.BondType.DOUBLE
+        and b.GetStereo() not in (Chem.BondStereo.STEREONONE, Chem.BondStereo.STEREOANY)
+    ]
+    stereo_codes = {}
+    if specified:
+        Chem.AssignCIPLabels(mol, atomsToLabel=[], bondsToLabel=specified)
+        for idx in specified:
+            bond = mol.GetBondWithIdx(idx)
+            label = bond.GetProp("_CIPCode") if bond.HasProp("_CIPCode") else None
+            if label not in ("E", "Z"):
+                raise ValueError("Cannot resolve specified double-bond stereochemistry")
+            stereo_codes[idx] = 10 if label == "E" else 20
     bonds_out = []
     for b in mol.GetBonds():
         u, v = old_to_new.get(b.GetBeginAtomIdx()), old_to_new.get(b.GetEndAtomIdx())
@@ -275,5 +327,5 @@ def _embed_smiles(mol: Mol, seed: int) -> _AtomGraph:
             continue
         u, v = sorted((u, v))
         order = int(b.GetBondTypeAsDouble())  # Kekulized above
-        bonds_out.append((u, v, order + (stereo_map.get(b.GetStereo(), 0) if order == 2 else 0)))
+        bonds_out.append((u, v, order + stereo_codes.get(b.GetIdx(), 0)))
     return _AtomGraph(tuple(atoms_out), tuple(bonds_out))
