@@ -19,18 +19,23 @@ line to turn sequences and ligand SMILES into 3D structures in mmCIF format.
 
 ## Key Features
 
-- **All-atom structures.** OC2 models proteins, RNA, DNA and small-molecule
-  ligands together, from individual chains to multicomponent complexes.
-- **Conformational ensembles.** Repeated sampling explores alternative shapes
-  of a molecule and arrangements of chains in a complex. Sample indices do
-  not represent time.
-- **Trunk-free diffusion.** The network refines relative geometry at every
-  denoising step. A separate solver converts that geometry into 3D coordinates.
+- **(a) Responses to perturbations.** A single structure captures one conformation.
+  Comparing ensembles across conditions can show how a sequence change or
+  ligand binding shifts the balance between conformations.
+- **(b) Multimodal ensemble generation.** OC2 generates independent all-atom
+  samples of proteins, RNA, DNA, small-molecule ligands and their complexes.
+- **(c) Paired-ensemble analysis.** Structural readouts include changes in
+  domain orientation, chain dimensions and binding pocket location.
+  Endpoint-based gFEP uses shifts in state populations to rank sequence
+  variants, ligands or targets.
+- **(d) Trunk-free diffusion.** OC2 runs the full network at each denoising
+  step to refine relative geometry. A parameter-free solver reconstructs
+  3D atomic coordinates.
 
-[![OpenComplex2 research overview and architecture. Panel d shows how the diffusion network and structure solver generate atomic coordinates.](img/Fig1_full.png)](img/Fig1_full.pdf)
+![OpenComplex2 overview showing perturbation responses, multimodal sampling, paired-ensemble analysis and the diffusion architecture](img/oc2_overview.png)
 
-*Panel d shows the OC2 architecture. Panel c illustrates downstream analyses
-outside this inference package. [View the full figure (PDF)](img/Fig1_full.pdf).*
+*The Python API and CLI generate structures and ensembles. The comparisons
+and gFEP scoring in panels a and c are downstream analyses outside this package.*
 
 ## Quick start
 
