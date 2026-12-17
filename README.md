@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://www.biorxiv.org/content/10.1101/2025.05.01.651643v2">OC2 Technical Report (bioRxiv)</a> ·
-  OC2 Paper (coming soon) ·
+  OC2.5 Paper (coming soon) ·
   <a href="https://huggingface.co/ocxlabs/OpenComplex2">Model weights (v2.5)</a>
   <br>
   <a href="#quick-start">Quick start</a> ·
